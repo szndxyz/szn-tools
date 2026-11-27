@@ -11,6 +11,7 @@ import html
 import os
 import random
 import re
+import secrets
 import socket
 import ssl
 import string
@@ -1056,10 +1057,11 @@ def cmd_ratelimit(argv):
         print(style(f"  no throttle in {a.count} requests at {a.wait}s spacing", GREEN))
     return 0
 
-# --------------------------------------------------------- password-BF -----
+
+# ---------------------------------------------------- password testing -----
 
 # The values people actually pick, first. Small on purpose: this is the
-# handful worth trying before generated values start.
+# handful worth trying before a longer list.
 COMMON_PASSWORDS = (
     "123456", "password", "123456789", "12345678", "12345", "qwerty", "1234567",
     "111111", "123123", "abc123", "1234567890", "1234", "password1", "000000",
@@ -1073,6 +1075,8 @@ COMMON_PASSWORDS = (
     "January2024!", "Company123", "Welcome1", "Welcome123", "Passw0rd",
 )
 
+DIGITS = string.digits
+
 
 def _url_path(url: str) -> str:
     """Just the path and query, which is what the browser client takes."""
@@ -1080,92 +1084,66 @@ def _url_path(url: str) -> str:
     return (parts.path or "/") + (("?" + parts.query) if parts.query else "")
 
 
-def _pick_login_form(forms: list[dict], page: str) -> dict | None:
-    """The form a person would fill in on this page.
+class LoginPage:
+    """The login page the operator typed, and the form fields it carries.
 
-    A form whose action resolves back to the page they pointed at wins, then
-    the first one with a password input, then the first form at all. A page
-    can hold a search box and a sign-in box; the path match is what tells the
-    two apart.
-    """
-    with_pass = [f for f in forms if any(i["type"] == "password" for i in f["inputs"])]
-    pool = with_pass or forms
-    if not pool:
-        return None
-    here = urllib.parse.urlsplit(page)
-    for form in pool:
-        action = urllib.parse.urlsplit(urllib.parse.urljoin(page, form["action"] or page))
-        if (action.path or "/") == (here.path or "/"):
-            return form
-    return pool[0]
-
-
-class _LoginForm:
-    """One login form and the cookie jar that survives every attempt.
-
-    The form is re-read from the page at the start and again whenever the
-    server starts refusing (403 / 419 / 429) or the token ages out, because a
-    CSRF value is single-use on most frameworks and a stale one turns every
-    later attempt into a false failure.
+    The rule this tool enforces is the one that makes a result trustworthy:
+    the page has to hold exactly one password field. Two password fields means
+    a sign-up form or a change-password form, and testing either of those tells
+    you nothing about a login. Everything else - the username field, hidden
+    tokens, the method - is read off that one form.
     """
 
-    def __init__(self, page: str, timeout: float = 8.0,
+    def __init__(self, url: str, timeout: float = 8.0,
                  user_field: str = "", pass_field: str = "") -> None:
-        self.page = norm_url(page)
+        self.url = norm_url(url)
         self.timeout = timeout
         self.user_override = user_field
         self.pass_override = pass_field
-        self.browser = Browser(self.page, timeout=timeout, insecure=True)
-        self.action = self.page
-        self.action_path = _url_path(self.page)
+        self.browser = Browser(self.url, timeout=timeout, insecure=True)
+        self.path = _url_path(self.url)
         self.method = "post"
         self.hidden: dict[str, str] = {}
-        self.user_field = "username"
+        self.user_field = ""
         self.pass_field = "password"
         self.error = ""
         self.ready = self.refresh()
 
     def refresh(self) -> bool:
-        r = self.browser.get(_url_path(self.page))
+        r = self.browser.get(self.path)
         if r.get("status", 0) == 0:
-            self.error = r.get("error") or "no response from the page"
+            self.error = r.get("error") or "no response from that page"
             return False
+        text = r.get("text") or ""
         scan = FormScan()
         try:
-            scan.feed(r.get("text") or "")
+            scan.feed(text)
         except Exception:
             pass
-        form = _pick_login_form(scan.forms, self.page)
-        if form is None:
-            self.error = "no form on that page - point it at the page that holds the login form"
+
+        password_inputs = [i for i in scan.inputs if i["type"] == "password"]
+        if not password_inputs:
+            self.error = ("that page has no password field - point this at the page "
+                          "that holds the login box")
+            return False
+        if len(password_inputs) > 1:
+            self.error = (f"that page has {len(password_inputs)} password fields - "
+                          f"this works on a page with exactly one (a sign-in box, "
+                          f"not a sign-up or change-password form)")
             return False
 
-        self.method = form["method"] if form["method"] in ("get", "post") else "post"
-        self.action = urllib.parse.urljoin(self.page, form["action"] or self.page)
-        base = urllib.parse.urlsplit(self.browser.base)
-        target = urllib.parse.urlsplit(self.action)
-        if (target.scheme, target.netloc) != (base.scheme, base.netloc):
-            # the form posts to another host: keep the cookies, move the client
-            moved = Browser(self.action, timeout=self.timeout, insecure=True)
-            moved.cookies.update(self.browser.cookies)
-            self.browser = moved
-        self.action_path = _url_path(self.action)
-
-        self.pass_field = next(
-            (item["name"] for item in form["inputs"] if item["type"] == "password"),
-            self.pass_override or "password")
-        self.user_field = next(
-            (item["name"] for item in form["inputs"]
-             if item["name"] != self.pass_field
-             and any(k in item["name"].lower() for k in LOGIN_FIELDS)),
-            self.user_override or "username")
-        if self.pass_override:
-            self.pass_field = self.pass_override
-        if self.user_override:
-            self.user_field = self.user_override
+        field = password_inputs[0]
+        form = next((f for f in scan.forms if field in f["inputs"]), None)
+        self.method = (form["method"] if form and form["method"] in ("get", "post")
+                       else "post")
+        self.pass_field = self.pass_override or field["name"] or "password"
+        self.user_field = self.user_override or next(
+            (i["name"] for i in (form["inputs"] if form else scan.inputs)
+             if i["name"] != field["name"]
+             and any(k in i["name"].lower() for k in LOGIN_FIELDS)), "")
 
         self.hidden = {}
-        for item in form["inputs"]:
+        for item in (form["inputs"] if form else scan.inputs):
             name = item["name"]
             if not name or name in (self.user_field, self.pass_field):
                 continue
@@ -1177,22 +1155,23 @@ class _LoginForm:
         return True
 
     def submit(self, user: str, password: str) -> dict:
-        """One real attempt: every hidden field, the user, and the value."""
+        """One attempt, sent straight at the url the operator typed."""
         data = dict(self.hidden)
-        data[self.user_field] = user
+        if self.user_field:
+            data[self.user_field] = user
         data[self.pass_field] = password
         body = urllib.parse.urlencode(data)
-        origin = urllib.parse.urlsplit(self.browser.base)
+        origin = urllib.parse.urlsplit(self.url)
         extra = {
             "content-type": "application/x-www-form-urlencoded",
-            "referer": self.page,
+            "referer": self.url,
             "origin": f"{origin.scheme}://{origin.netloc}",
         }
         if self.method == "post":
-            return self.browser.get(self.action_path, method="POST",
+            return self.browser.get(self.path, method="POST",
                                     body=body.encode(), extra=extra)
-        sep = "&" if "?" in self.action_path else "?"
-        return self.browser.get(self.action_path + sep + body, extra=extra)
+        sep = "&" if "?" in self.path else "?"
+        return self.browser.get(self.path + sep + body, extra=extra)
 
 
 def _shape(r: dict) -> dict:
@@ -1205,10 +1184,10 @@ def _shape(r: dict) -> dict:
 def _judge(base: dict, r: dict, success_text: str, fail_text: str) -> tuple[bool, str]:
     """Did this response differ from the known-wrong baseline, and how?
 
-    One differing signal is not proof, so the reason is returned with the
-    verdict and printed next to the row. Anything 4xx/5xx is a refusal no
-    matter what the body says - a 419 token-expired page that happens to lack
-    the word "invalid" is not a login.
+    One differing signal is not proof, so the reason comes back with the
+    verdict and is printed next to the row. Anything 4xx/5xx is a refusal no
+    matter what the body says - a token-expired page that happens to lack the
+    word "invalid" is not a login.
     """
     status = r.get("status", 0)
     if status == 0:
@@ -1238,33 +1217,11 @@ def _judge(base: dict, r: dict, success_text: str, fail_text: str) -> tuple[bool
     return False, ""
 
 
-def _value_stream(a):
-    """A generator of password values; count 0 means keep producing."""
-    if a.type == "custom":
-        raw = a.value or "123456"
-        return iter([v.strip() for v in raw.split(",") if v.strip()])
-    if a.type == "passlist":
-        values = lines_from(a.list, COMMON_PASSWORDS) if a.list else list(COMMON_PASSWORDS)
-        if a.count:
-            values = values[:a.count]
-        return iter(values)
-    charset = a.charset or (string.ascii_letters + string.digits)
-    length = max(1, a.length)
-    limit = max(0, a.count)
-
-    def gen():
-        made = 0
-        while limit == 0 or made < limit:
-            made += 1
-            yield "".join(random.choice(charset) for _ in range(length))
-    return gen()
-
-
 def _attempt_worker(page: str, timeout: float, user: str, success_text: str,
                     fail_text: str, delay: float, values, lock, counter: list,
                     stop: threading.Event, results: list, bases: list,
                     warnings: list, refresh_every: int = 25) -> None:
-    form = _LoginForm(page, timeout)
+    form = LoginPage(page, timeout)
     if not form.ready:
         with lock:
             results.append((0, "", 0, 0, "", "form error", form.error))
@@ -1293,7 +1250,7 @@ def _attempt_worker(page: str, timeout: float, user: str, success_text: str,
         r = form.submit(user, value)
         tries += 1
         # A token that expired or a server that throttled is not a wrong
-        # password: refresh the form and send the same value again before it
+        # password: refresh the page and resend the same value before it
         # counts as an attempt.
         for _retry in range(2):
             status = r.get("status", 0)
@@ -1337,56 +1294,21 @@ def _classes(value: str) -> str:
     return "+".join(parts) or "empty"
 
 
-@register("password-BF", "website",
-          "send each generated password at a login form and report the one that works",
-          "szn password-BF <url> [--type random|passlist|custom] [--length 10] "
-          "[--count 50] [--user admin] [--value v] [--output file]",
-          aliases=("passbf", "pbf"),
-          params=(
-              Param("target url", "", "text", "the page that holds the login form"),
-              Param("user name", "--user", "text", "the account to test", "admin"),
-              Param("password source", "--type", "choice", "", "random",
-                    ("random", "passlist", "custom")),
-              Param("length", "--length", "int", "", 10),
-              Param("how many", "--count", "int", "0 keeps going until stopped", 50),
-              Param("one value", "--value", "text", "used with custom; comma-separates"),
-              Param("save to", "--output", "text", "where the JSON report goes"),
-          ))
-def cmd_passwordBF(argv):
-    p = _parser("password-BF",
-                "Generate password values and send each one at the login form as a real request.")
-    p.add_argument("url")
-    p.add_argument("--type", dest="type", default="random",
-                   choices=["random", "passlist", "custom"])
-    p.add_argument("--charset", default="")
-    p.add_argument("--length", type=int, default=10)
-    p.add_argument("--count", type=int, default=50)
-    p.add_argument("--value", default="")
-    p.add_argument("--list", default="", help="wordlist for --type passlist")
-    p.add_argument("--user", default="admin")
-    p.add_argument("--user-field", default="")
-    p.add_argument("--pass-field", default="")
-    p.add_argument("--success-text", default="")
-    p.add_argument("--fail-text", default="invalid")
-    p.add_argument("--delay", type=float, default=0.0)
-    p.add_argument("--workers", type=int, default=1)
-    p.add_argument("--timeout", type=float, default=8.0)
-    p.add_argument("--output", default="")
-    a = p.parse_args(argv)
-
-    page = norm_url(a.url)
-    form = _LoginForm(page, a.timeout, a.user_field, a.pass_field)
+def _run_attempts(page: str, a, values, label: str) -> int:
+    """Shared body of both tools: build the form, run the values, report."""
+    form = LoginPage(page, a.timeout, a.user_field, a.pass_field)
     if not form.ready:
         log("err", form.error)
         return 1
 
     print(style(f"  target   {page}", PURPLE))
-    print(style(f"  form     {form.method.upper()} {form.action}", PURPLE))
+    print(style(f"  sends to {page}  ({form.method.upper()})", PURPLE))
+    fields = form.pass_field if not form.user_field else \
+        f"{form.user_field} + {form.pass_field}"
     carried = f"   ({len(form.hidden)} hidden field(s) carried)" if form.hidden else ""
-    print(style(f"  fields   {form.user_field} / {form.pass_field}{carried}", DIM, GREY))
+    print(style(f"  fields   {fields}{carried}", DIM, GREY))
 
     workers = max(1, a.workers)
-    values = _value_stream(a)
     lock = threading.Lock()
     counter = [0]
     stop = threading.Event()
@@ -1394,8 +1316,7 @@ def cmd_passwordBF(argv):
     bases: list[dict] = []
     warnings: list[str] = []
 
-    print(style(f"  sending  {a.type} values as {a.user!r}"
-                f"  -  {workers} at a time", DIM, GREY))
+    print(style(f"  trying   {label} as {a.user!r}  -  {workers} at a time", DIM, GREY))
     started = time.time()
     threads = []
     for _ in range(workers):
@@ -1419,16 +1340,16 @@ def cmd_passwordBF(argv):
 
     elapsed = time.time() - started
     results.sort(key=lambda row: row[0])
-    form_errors = [row for row in results if row[5] == "form error"]
-    if form_errors:
-        log("err", form_errors[0][6])
+    errors = [row for row in results if row[5] == "form error"]
+    if errors:
+        log("err", errors[0][6])
         return 1
 
     if bases:
         base = bases[0]
         where = f" -> {base['location']}" if base["location"] else ""
         print(style(f"  baseline {base['status']}  -  {base['size']} B{where}"
-                    f"   (a wrong password)", DIM, GREY))
+                    f"   (one deliberately wrong password)", DIM, GREY))
 
     accepted = [row for row in results if row[5] == "accepted"]
     rows = [(str(idx), value, str(status), f"{size} B", location or "-",
@@ -1436,7 +1357,7 @@ def cmd_passwordBF(argv):
             for idx, value, status, size, location, verdict, why in results]
     if rows:
         shown = rows if len(rows) <= 40 else rows[:40]
-        title = "login attempts" if len(rows) <= 40 else f"login attempts - first 40 of {len(rows)}"
+        title = "attempts" if len(rows) <= 40 else f"attempts - first 40 of {len(rows)}"
         _report(title, shown, ("#", "password", "status", "size", "redirect", "verdict"))
         if len(rows) > 40:
             print(style(f"  {len(rows) - 40} more attempt(s) in the saved file", DIM, GREY))
@@ -1447,25 +1368,28 @@ def cmd_passwordBF(argv):
     else:
         print(style(f"  no accepted value in {len(results)} attempt(s)"
                     f"  -  {elapsed:.1f}s", YELLOW))
+        print(style("  what next  try --success-text with a word only the logged-in "
+                    "page shows", DIM, GREY))
 
     attempted = [row[1] for row in results]
     if attempted:
         analysis = [(value, str(len(value)), f"{entropy(value):.2f}", _classes(value))
                     for value in attempted[:20]]
-        title = "value analysis" if len(attempted) <= 20 else f"value analysis - first 20 of {len(attempted)}"
+        title = ("value analysis" if len(attempted) <= 20
+                 else f"value analysis - first 20 of {len(attempted)}")
         _report(title, analysis, ("value", "length", "entropy", "classes"))
 
     out = a.output or os.path.join(
         ensure_state("jobs"),
-        f"passbf-{urllib.parse.urlsplit(page).hostname or 'target'}-{now_stamp()}.json")
+        f"{label.split()[0]}-{urllib.parse.urlsplit(page).hostname or 'target'}"
+        f"-{now_stamp()}.json")
     payload = {
         "target": page,
-        "action": form.action,
         "method": form.method,
         "user_field": form.user_field,
         "pass_field": form.pass_field,
         "user": a.user,
-        "mode": a.type,
+        "mode": label,
         "started": now_stamp(),
         "seconds": round(elapsed, 2),
         "attempts": len(results),
@@ -1481,3 +1405,105 @@ def cmd_passwordBF(argv):
     except OSError as exc:
         print(style(f"  could not save the report: {exc}", YELLOW))
     return 0
+
+
+def _common_args(p, extra: str) -> None:
+    """The settings both password tools share, each with a plain-word help."""
+    p.add_argument("url", help="the full address of the page with the login box")
+    p.add_argument("--user", default="admin",
+                   help="the account name to try (skipped if the page has no user field)")
+    p.add_argument("--user-field", default="", help="override the username field name")
+    p.add_argument("--pass-field", default="", help="override the password field name")
+    p.add_argument("--success-text", default="",
+                   help="a word that only appears once logged in, e.g. 'logout'")
+    p.add_argument("--fail-text", default="invalid",
+                   help="the word a rejected attempt shows (default: invalid)")
+    p.add_argument("--delay", type=float, default=0.0,
+                   help="seconds to wait between attempts")
+    p.add_argument("--workers", type=int, default=1,
+                   help="how many attempts run at the same time")
+    p.add_argument("--timeout", type=float, default=8.0, help="seconds per request")
+    p.add_argument("--output", default="", help="where to save the json report")
+    p.add_argument("--yes", action="store_true", help="accepted for compatibility")
+    p.add_argument("--force", action="store_true", help="accepted for compatibility")
+    if extra:
+        p.epilog = extra
+
+
+@register("passlist", "website",
+          "try a list of passwords against one login page",
+          "szn passlist <url> [--list file] [--count 50] [--user admin] [--output file]",
+          aliases=("password-BF", "passbf", "pbf"),
+          params=(
+              Param("login page", "", "text",
+                    "the full address, e.g. https://site.com/login"),
+              Param("user name", "--user", "text",
+                    "the account to try; leave it if the page has no user field", "admin"),
+              Param("wordlist", "--list", "text",
+                    "a text file, one password per line; blank uses the built-in list"),
+              Param("how many", "--count", "int",
+                    "how many entries from the list to try; 0 means the whole list", 50),
+              Param("wait between", "--delay", "float",
+                    "seconds between attempts; raise it if the site throttles", 0.0),
+              Param("save to", "--output", "text", "where the json report goes"),
+          ))
+def cmd_passlist(argv):
+    p = _parser("passlist",
+                "Send each password from a list at one login page and report which "
+                "one is accepted. The page must hold exactly one password field.")
+    _common_args(p, "The page must have exactly one password field. A wrong "
+                    "attempt is sent first to learn what rejection looks like.")
+    p.add_argument("--list", default="", help="a file, one password per line")
+    p.add_argument("--count", type=int, default=50,
+                   help="how many entries to try; 0 means the whole list")
+    a = p.parse_args(argv)
+
+    values = lines_from(a.list, COMMON_PASSWORDS) if a.list else list(COMMON_PASSWORDS)
+    if a.count:
+        values = values[:a.count]
+    if not values:
+        log("err", "that list is empty - nothing to try")
+        return 1
+    return _run_attempts(norm_url(a.url), a, iter(values),
+                         f"passlist ({len(values)} value(s))")
+
+
+@register("random", "website",
+          "try random numbers of one length against one login page",
+          "szn random <url> [--length 6] [--count 100] [--user admin] [--output file]",
+          aliases=("randbf", "numbf"),
+          params=(
+              Param("login page", "", "text",
+                    "the full address, e.g. https://site.com/login"),
+              Param("length", "--length", "int", "how many digits each password has", 6),
+              Param("how many", "--count", "int",
+                    "how many random numbers to try; 0 never stops", 100),
+              Param("user name", "--user", "text",
+                    "the account to try; leave it if the page has no user field", "admin"),
+              Param("wait between", "--delay", "float",
+                    "seconds between attempts; raise it if the site throttles", 0.0),
+              Param("save to", "--output", "text", "where the json report goes"),
+          ))
+def cmd_random(argv):
+    p = _parser("random",
+                "Generate random numbers of one length and send each at one login "
+                "page. The page must hold exactly one password field.")
+    _common_args(p, "Every value is digits only, of --length. The page must have "
+                    "exactly one password field.")
+    p.add_argument("--length", type=int, default=6, help="digits per password")
+    p.add_argument("--count", type=int, default=100,
+                   help="how many numbers to try; 0 never stops")
+    a = p.parse_args(argv)
+
+    length = max(1, a.length)
+    limit = max(0, a.count)
+
+    def gen():
+        made = 0
+        while limit == 0 or made < limit:
+            made += 1
+            yield "".join(secrets.choice(DIGITS) for _ in range(length))
+
+    scope = f"{limit} value(s)" if limit else "until stopped"
+    return _run_attempts(norm_url(a.url), a, gen(),
+                         f"random {length}-digit ({scope})")

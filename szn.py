@@ -51,7 +51,7 @@ from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from typing import Callable
 
-VERSION = "1.12.0"
+VERSION = "1.13.0"
 
 # Where this build lives. The boot screen asks for the VERSION file once every
 # 12 hours and says so when GitHub has a newer one; `szn update` does the same
@@ -3347,9 +3347,14 @@ def ensure_on_path() -> str:
     """Register this folder on the user PATH once. Returns a notice or ''."""
     if os.name != "nt" or os.environ.get("SZN_NO_PATH"):
         return ""
+    here = os.path.dirname(os.path.abspath(__file__))
+    if "site-packages" in here or "dist-packages" in here:
+        # installed by pip: the console script is already on PATH, and adding
+        # site-packages to PATH would be noise
+        return ""
     try:
         import winreg
-        target = os.path.dirname(os.path.abspath(__file__))
+        target = here
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment", 0, winreg.KEY_READ) as key:
             try:
                 current, kind = winreg.QueryValueEx(key, "Path")

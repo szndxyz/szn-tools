@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "szn-tools"
+dynamic = ["version"]
+description = "SZN Tools - animated terminal toolbench, stdlib only, 81 tools"
+readme = "README.md"
+requires-python = ">=3.10"
+keywords = ["cli", "tui", "toolbench", "security", "pentest", "recon"]
+classifiers = [
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Topic :: Security",
+    "Topic :: System :: Systems Administration",
+]
+
+[project.scripts]
+szn = "szn:main"
+
+[project.urls]
+Source = "https://github.com/szndxyz/szn-tools"
+
+[tool.setuptools]
+py-modules = ["szn"]
+packages = ["modules"]
+
+[tool.setuptools.dynamic]
+version = { file = ["VERSION"] }

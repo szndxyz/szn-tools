@@ -22,7 +22,7 @@ import time
 import urllib.parse
 
 import szn
-from szn import (BOLD, CYAN, DIM, GREEN, GREY, PINK, PURPLE, RED, YELLOW,
+from szn import (BOLD, CYAN, DIM, GREEN, GREY, PINK, PURPLE, RED, YELLOW, Param,
                  _parser, human, log, register, style)
 from modules.common import (CMDI, DIRS, PARAMS, SQLI, SSRF_TARGETS, TRAVERSAL, XSS,
                             ensure_state, hostport, norm_url, parallel, print_table,
@@ -1095,7 +1095,26 @@ def _older(found: str, ceiling: str) -> bool:
           "szn full-scan <url> [--deep] [--ports 1-1024] [--workers 200] "
           "[--timeout 8] [--origin IP] [--cf-clearance TOKEN] [--cf-ua UA] "
           "[--out report.json]",
-          aliases=("fullscan", "scan"))
+          aliases=("fullscan", "scan"),
+          params=(
+              Param("site address", "", "text",
+                    "the full address, e.g. https://site.com", ""),
+              Param("look deeper", "--deep", "switch",
+                    "wider port range, more pages, more parameters", False),
+              Param("ports", "--ports", "text",
+                    "which ports to try; blank uses the usual 81", ""),
+              Param("behind cloudflare?", "--origin", "text",
+                    "the server's real IP, when the site hides behind Cloudflare. "
+                    "Leave blank unless you know it; the scan then goes through "
+                    "the normal address", ""),
+              Param("cloudflare cookie", "--cf-clearance", "text",
+                    "a cf_clearance cookie copied from a browser that already got "
+                    "past the challenge. Leave blank unless the scan keeps meeting "
+                    "a bot check", ""),
+              Param("browser to look like", "--profile", "choice",
+                    "which browser fingerprint to send", "chrome",
+                    ("chrome", "firefox", "safari", "googlebot", "curl")),
+          ))
 def cmd_full_scan(argv):
     p = _parser("full-scan", "One pass over a site: fingerprint, get past the bot "
                              "check, map the ports, crawl the surface, probe, report.")
@@ -1105,11 +1124,19 @@ def cmd_full_scan(argv):
     p.add_argument("--ports", help="range or list: 1-1024, 22,80,443 (default: top 81)")
     p.add_argument("--workers", type=int, default=200)
     p.add_argument("--timeout", type=float, default=8.0)
-    p.add_argument("--origin", default="", help="hit this IP/port directly with the real Host")
-    p.add_argument("--cf-clearance", default="", help="a cf_clearance token already solved")
-    p.add_argument("--cf-ua", default="", help="the user-agent that solved the challenge")
+    p.add_argument("--origin", default="",
+                   help="the server's own IP, skipping Cloudflare. Use it only when "
+                        "you know the origin address - it goes straight past the edge")
+    p.add_argument("--cf-clearance", default="",
+                   help="a cf_clearance cookie copied from a browser that already "
+                        "passed the Cloudflare check")
+    p.add_argument("--cf-ua", default="",
+                   help="the user-agent of the browser that solved the challenge; "
+                        "a clearance cookie only works with the agent that earned it")
     p.add_argument("--profile", default="chrome",
-                   choices=tuple(PROFILES), help="which browser to look like")
+                   choices=tuple(PROFILES),
+                   help="which browser to look like: chrome, firefox, safari, "
+                        "googlebot, curl")
     p.add_argument("--out", help="write the whole run as json")
     p.add_argument("--yes", action="store_true", help="accepted for compatibility")
     p.add_argument("--force", action="store_true", help="accepted for compatibility")

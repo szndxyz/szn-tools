@@ -21,12 +21,26 @@ Animated terminal toolbench. Core is one Python file, tools are plain modules �
 szn
 ```
 
-On first run the script writes its own folder to `HKCU\Environment\Path` and broadcasts
-`WM_SETTINGCHANGE`, so a fresh shell resolves `szn` to `szn.bat` here. Nothing to install.
+Two ways in, both stdlib-only:
+
+```bat
+pip install szn-tools        # once it is on PyPI, puts szn on PATH
+pip install git+https://github.com/szndxyz/szn-tools.git
+pip install .                # from a clone
+```
+
+Or run it straight from the folder with nothing installed — on first run the script
+writes its own folder to `HKCU\Environment\Path` and broadcasts `WM_SETTINGCHANGE`,
+so a fresh shell resolves `szn` to `szn.bat` here.
 
 ```bat
 python szn.py        # if the folder is not on PATH yet
 ```
+
+Installed by pip, the `szn` console script is what runs; the PATH self-registration
+skips itself when it is inside `site-packages` so nothing is added twice.
+
+To cut a wheel yourself: `python -m pip wheel . --no-deps -w dist`.
 
 ## Startup
 
@@ -42,12 +56,12 @@ Five tabs across the top, switched with `←→` or `A D`:
 | tab | holds |
 |-|-|
 | `PC` | hash, strings, shred, sysinfo, ps, rat, trojan, ransim, persist, privesc, inject, dllaudit, service, tokaudit, uac, edr, c2, expval |
-| `WEBSITE` | url, http, ping, ip, scrape, stress, apistress, fuzz, paramfuzz, dirb, auth, session, sqli, xss, ssrf, smuggle, upload, ws, waf, ratelimit, nginx2root, ruby2shell, rapidreset, h2continuation |
+| `WEBSITE` | url, http, ping, ip, scrape, stress, apistress, fuzz, paramfuzz, dirb, auth, session, passlist, random, sqli, xss, ssrf, smuggle, upload, ws, waf, ratelimit, nginx2root, ruby2shell, rapidreset, h2continuation |
 | `VULN` | full-scan, portscan, dns, php2shell, node2shell, react2shell, http2shell, pocbuilder, reproduce, patchdiff, deps, deser, cmdi, traversal, sandbox, regress, detect2shell, mhddos, saddam, ha3k |
 | `MISC` | b64, hex, rot, passgen, uuid, token, banner, menu, payloads, pocs, replay, cases, labs, modgen, exec, export, env |
 | `SETTINGS` | colour, animation, speed, selection, PATH state |
 
-Eighty-one tools registered, seventy-nine in the tab lists (`menu` and `banner` are callable
+Eighty-two tools registered, eighty in the tab lists (`menu` and `banner` are callable
 but hidden from the menu). Every tab's tools are laid out vertically under the bar and
 scroll when the list is longer than the window; only `[+] name` takes the purple highlight —
 the description beside it stays plain.
@@ -150,7 +164,7 @@ written to `%USERPROFILE%\.szn\settings.json` so the next launch starts the same
 
 ## Tools
 
-Every row in the menu is prefixed `[+]`. Seventy-nine tools, grouped by tab.
+Every row in the menu is prefixed `[+]`. Eighty tools, grouped by tab.
 
 ### PC — Windows endpoint
 
@@ -199,7 +213,8 @@ Every row in the menu is prefixed `[+]`. Seventy-nine tools, grouped by tab.
 | `[+] ws` | assess WebSocket handshake and framing |
 | `[+] waf` | evaluate defensive behaviour and fingerprint the WAF |
 | `[+] ratelimit` | evaluate request throttling and `Retry-After` handling |
-| `[+] password-BF` | send each generated password at the login form as a real request, report the one that works |
+| `[+] passlist` | try a list of passwords against one login page, report the one that is accepted |
+| `[+] random` | try random numbers of one length against one login page |
 | `[+] nginx2root` | NGINX2Root — CVE-2026-123633 / CVE-2026-123634 unauthenticated h2 stream-teardown UAF |
 | `[+] ruby2shell` | Ruby2Shell — CVE-2026-132825 one-byte heap overflow in Rails / Sinatra param parsing |
 | `[+] rapidreset` | CVE-2023-44487 — h2 HEADERS + RST_STREAM reset amplification |
@@ -271,7 +286,18 @@ Each takes `--poc out.py` and writes a standalone replay script carrying the sam
 
 ## full-scan
 
-`szn full-scan <url>` runs six phases in one pass and prints one verdict:
+`szn full-scan <url>` runs six phases in one pass and prints one verdict. The only
+setting you have to supply is the address; the form explains the rest in plain words,
+and leaving them blank is the normal case.
+
+| setting | plain words |
+|-|-|
+| site address | the full address, `https://site.com` |
+| look deeper | more ports, more pages, more parameters |
+| ports | which ports to try; blank uses the usual 81 |
+| behind cloudflare? | the server's real IP. Only when you already know it — it skips Cloudflare entirely |
+| cloudflare cookie | a `cf_clearance` cookie copied from a browser that already passed the challenge. Only when the scan keeps meeting a bot check |
+| browser to look like | chrome, firefox, safari, googlebot, curl |
 
 | phase | what it does |
 |-|-|
@@ -310,6 +336,48 @@ frames that come back. It does not decode response headers — that would need t
 full HPACK Huffman table, and the fingerprint is built from what the client
 sends.
 
+
+## passlist / random
+
+Both send real requests at the page you name. Neither guesses at the form: the page has
+to hold **exactly one password field**. Zero means there is no login box there; two means
+a sign-up or change-password form, and testing that tells you nothing about a login. The
+tool says which case it hit and stops.
+
+| tool | what it sends |
+|-|-|
+| `passlist` | each line of a list — built-in common passwords, or `--list file` |
+| `random` | random digits only, `--length` of them |
+
+```
+szn passlist https://site.com/login
+szn passlist https://site.com/login --list rockyou.txt --count 5000 --delay 0.2
+szn random   https://site.com/login --length 6 --count 1000
+```
+
+The request goes to the address you typed, not to wherever the form's `action` points —
+the url in the command is the url that gets the POST. The username field, hidden tokens
+and the method are read off that page; if the page has no user field, only the password
+is sent.
+
+A verdict is a difference from a baseline, not a guess. One deliberately wrong password
+is sent first to learn what rejection looks like, then each attempt is compared against
+it: status change, redirect target change, the failure word disappearing, or the page
+changing shape by more than 25%. Anything 4xx/5xx is a rejection no matter what the body
+says. The reason is printed next to the row, so a hit is explainable and a miss is too.
+
+| setting | plain words |
+|-|-|
+| login page | the full address, `https://site.com/login` |
+| user name | the account to try; leave it if the page has no user field |
+| wordlist | a text file, one password per line; blank uses the built-in list |
+| length | how many digits each random password has |
+| how many | how many values to try; 0 means the whole list, or never stop |
+| wait between | seconds between attempts; raise it if the site throttles |
+| success text | a word that only appears once logged in, e.g. `logout` — the strongest signal there is |
+
+Every run writes a json report: the target, the fields used, the baseline, each attempt
+with status/size/redirect, and the accepted value if there is one.
 
 ## Rendering
 
@@ -398,7 +466,7 @@ all of them at once.
 
 The startup layer, the renderer and the registry live in `szn.py` on purpose: one file is one
 `python szn.py` away from working on any box, and nothing has to resolve a package path before
-the first frame. The domain tools sit in `modules/` because eighty-one functions in one file
+the first frame. The domain tools sit in `modules/` because eighty-two functions in one file
 stop being readable. The loader inserts the script directory on `sys.path`, aliases the running
 `__main__` as `szn`, then imports every `modules/*.py` except `common` — a module that throws
 prints one red line and the rest still load, so a half-written module never breaks the bench.

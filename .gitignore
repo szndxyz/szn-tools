@@ -2,3 +2,6 @@ __pycache__/
 *.py[cod]
 .szn/
 *.log
+dist/
+build/
+*.egg-info/

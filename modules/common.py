@@ -68,8 +68,14 @@ def read_bytes(path: str, default: bytes = b"") -> bytes:
 
 
 def lines_from(path: str, default: tuple[str, ...] = ()) -> list[str]:
-    """A wordlist off disk, or the caller's fallback when it is missing or empty."""
-    got = [line.strip() for line in read_text(path).splitlines() if line.strip()]
+    """A wordlist off disk, or the caller's fallback when it is missing or empty.
+
+    A list written by an editor on Windows can start with a byte-order mark;
+    left in, the first entry never matches ("\\ufeffadmin" is not "admin").
+    """
+    got = [line.strip().lstrip("\ufeff").strip()
+           for line in read_text(path).splitlines()]
+    got = [line for line in got if line]
     return got or list(default)
 
 

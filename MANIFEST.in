@@ -1,0 +1,4 @@
+include README.md
+include VERSION
+include szn.bat
+include modules/*.py
