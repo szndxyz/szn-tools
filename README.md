@@ -507,4 +507,37 @@ To build the artifacts yourself: `python -m pip install build && python -m build
 leaves a wheel and an sdist in `dist/`. Uploading is `python -m twine upload dist/*` with a
 PyPI token in `~/.pypirc` or `TWINE_PASSWORD`.
 
+## Releasing
+
+`.github/workflows/publish.yml` does the upload, with no token stored anywhere. PyPI trusts
+the repository over OpenID Connect, so each run mints its own short-lived credential.
+
+The PyPI side is filled in once, at
+<https://pypi.org/manage/account/publishing/> (or the pending-publisher form on your first
+upload):
+
+| field | value |
+|-|-|
+| PyPI project name | `szn-tools` |
+| owner | `szndxyz` |
+| repository name | `szn-tools` |
+| workflow name | `publish.yml` |
+| environment | `pypi` |
+
+Then a release is two commands:
+
+```
+# bump VERSION and the VERSION line in szn.py, commit, push
+git tag v1.13.0
+git push origin v1.13.0
+```
+
+The tag starts the workflow. It refuses to build unless the tag, `VERSION` and `szn.py`
+all agree, runs the compile and `-h` smoke checks, builds the wheel and sdist, asserts the
+`modules/*` code is inside both artifacts, and only then publishes through the `pypi`
+environment. A bad tag fails before anything reaches the index.
+
+`workflow_dispatch` is enabled too, so the same run can be started by hand from the
+Actions tab — useful for the very first upload.
+
 

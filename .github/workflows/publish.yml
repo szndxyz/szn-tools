@@ -1,0 +1,98 @@
+name: publish
+
+# Uploads to PyPI when a tag like v1.13.0 is pushed, or when you press Run
+# workflow. Nothing is stored as a secret: PyPI trusts this repository through
+# OpenID Connect, so the token is minted per run and dies with it.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build the wheel and sdist
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: VERSION and szn.py agree
+        run: |
+          python - <<'PY'
+          import re, sys
+          version = open("VERSION", encoding="utf-8").read().strip()
+          source = open("szn.py", encoding="utf-8").read()
+          found = re.search(r'^VERSION = "([^"]+)"', source, re.M)
+          if not found:
+              sys.exit("no VERSION line in szn.py")
+          print("VERSION", version, "szn.py", found.group(1))
+          sys.exit(0 if version == found.group(1) else "the two versions disagree")
+          PY
+
+      - name: the tag matches VERSION
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          file="$(tr -d ' \t\r\n' < VERSION)"
+          tag="${GITHUB_REF_NAME#v}"
+          echo "VERSION=$file  tag=$tag"
+          test "$file" = "$tag"
+
+      - name: it runs
+        run: |
+          python -m compileall -q szn.py modules
+          python szn.py --version
+          python szn.py passlist -h > /dev/null
+          python szn.py random -h > /dev/null
+          python -c "import szn; print(len(szn.TOOLS), 'tools loaded')"
+
+      - name: build
+        run: |
+          python -m pip install --upgrade build
+          python -m build
+
+      - name: the artifacts carry the code, not just the metadata
+        run: |
+          python - <<'PY'
+          import glob, tarfile, zipfile
+          wheel = glob.glob("dist/*.whl")[0]
+          sdist = glob.glob("dist/*.tar.gz")[0]
+          in_wheel = zipfile.ZipFile(wheel).namelist()
+          in_sdist = tarfile.open(sdist).getnames()
+          need = ["szn.py", "website.py", "scan.py", "common.py"]
+          for name in need:
+              assert any(n.endswith(name) for n in in_wheel), "wheel missing " + name
+              assert any(n.endswith(name) for n in in_sdist), "sdist missing " + name
+          print(wheel, len(in_wheel), "entries")
+          print(sdist, len(in_sdist), "entries")
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    name: upload to PyPI
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/szn-tools
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+
+      - uses: pypa/gh-action-pypi-publish@release/v1
