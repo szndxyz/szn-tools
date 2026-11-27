@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "szn-tools"
 dynamic = ["version"]
-description = "SZN Tools - animated terminal toolbench, stdlib only, 81 tools"
+description = "SZN Tools - animated terminal toolbench, 82 tools, stdlib only"
 readme = "README.md"
 requires-python = ">=3.10"
 keywords = ["cli", "tui", "toolbench", "security", "pentest", "recon"]
