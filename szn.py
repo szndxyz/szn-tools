@@ -3011,6 +3011,7 @@ class TUI:
             self.all_form = list(params)
             self.form_i = 0
             self.form_vals = {}
+            self._fit_form()
             self.mode = "form"
         else:
             self.form = []

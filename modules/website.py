@@ -1107,12 +1107,21 @@ class LoginPage:
         self.user_field = ""
         self.pass_field = "password"
         self.error = ""
+        self.wall = ""
         self.ready = self.refresh()
 
     def refresh(self) -> bool:
         r = self.browser.get(self.path)
         if r.get("status", 0) == 0:
             self.error = r.get("error") or "no response from that page"
+            return False
+        # A wall answers before the box does. Say which wall, not "no password
+        # field" - a 404 or a cloudflare 200 means the address is wrong or the
+        # page is refusing, and neither is a login page missing its box.
+        wall = _blocked(r)
+        if wall:
+            self.wall = wall
+            self.error = wall
             return False
         text = r.get("text") or ""
         scan = FormScan()
@@ -1257,19 +1266,105 @@ def _judge(base: dict, r: dict, success_text: str, fail_text: str) -> tuple[bool
     return False, ""
 
 
+BLOCK_MARKS = (
+    "attention required", "just a moment", "checking your browser",
+    "cf-error-details", "cloudflare ray id", "web application firewall",
+    "request blocked", "you have been blocked", "access denied",
+    "direct ip access not allowed", "sorry, you have been blocked",
+)
+# Cloudflare numbers its refusals in the body: "error code: 1003", "Error 1020".
+BLOCK_CODE = re.compile(r"error(?:\s+code)?:?\s*\d{3,4}\b")
+
+
+def _blocked(r: dict) -> str:
+    """Is this an answer, or a refusal to answer? Returns the plain reason.
+
+    A 200 is not proof of a login page: Cloudflare and most WAFs serve their
+    block page with a 200. The marks below are the bodies those pages carry, so
+    a run stops at the first one instead of grinding a thousand values into a
+    wall.
+    """
+    status = r.get("status", 0)
+    if status == 0:
+        return "no response from that address"
+    text = (r.get("text") or "").lower()
+    for mark in BLOCK_MARKS:
+        if mark in text:
+            return f"the page answered with a block page ({mark})"
+    code = BLOCK_CODE.search(text)
+    if code:
+        return f"the page answered with a block page ({code.group(0)})"
+    if status == 403:
+        return "the server refused the request (403)"
+    if status == 404:
+        return "nothing is at that address (404)"
+    if status == 429:
+        return ("the site is throttling requests (429) - wait, then try a "
+                "lower --workers")
+    if 500 <= status <= 599:
+        return f"the server is failing (status {status})"
+    return ""
+
+
+def _short_block(why: str) -> str:
+    """The table cell version of a block reason - the full one goes below it."""
+    if "block page" in why:
+        return "block page"
+    if "refused the request" in why:
+        return "403"
+    if "nothing is at that address" in why:
+        return "404"
+    if "no response" in why:
+        return "no response"
+    if "throttling" in why:
+        return "429"
+    if "server is failing" in why:
+        return "server error"
+    return "refused"
+
+
+def _next_step(why: str, mode: str) -> str:
+    """What to try after a wall, in plain words, matched to what the wall was."""
+    if "throttling" in why:
+        return "wait a minute, then run it again with a lower --workers"
+    if "server is failing" in why:
+        return "the site is failing right now - try again later"
+    if "no response" in why:
+        return "nothing answered - check the address and the port"
+    if "block page" in why:
+        return ("the page is refusing automated requests - try send as direct, "
+                "or check the address" if mode == "form"
+                else "the page is refusing automated requests - check the address")
+    return ("try send as direct, or check the address" if mode == "form"
+            else "check the address - the target refused the request")
+
+
 def _attempt_worker(page: str, timeout: float, user: str, success_text: str,
                     fail_text: str, delay: float, values, lock, counter: list,
                     stop: threading.Event, results: list, bases: list,
                     warnings: list, refresh_every: int = 25,
                     user_field: str = "", pass_field: str = "",
-                    mode: str = "form") -> None:
+                    mode: str = "form", probe: dict | None = None) -> None:
     maker = DirectPage if mode == "direct" else LoginPage
     form = maker(page, timeout, user_field, pass_field)
     if not form.ready:
         with lock:
             results.append((0, "", 0, 0, "", "form error", form.error))
         return
-    base = _shape(form.submit(user, "szn-wrong-" + rand_token(10)))
+    # The pre-flight probe already asked what a wrong password looks like, so
+    # it is the baseline. Sending a second one only doubles the noise a wall
+    # counts against the address.
+    base_r = probe if probe is not None else \
+        form.submit(user, "szn-wrong-" + rand_token(10))
+    why = _blocked(base_r)
+    if why:
+        with lock:
+            results.append((0, "", base_r.get("status", 0),
+                            len(base_r.get("body", b"")), "", "blocked", why))
+            if not warnings:
+                warnings.append(why)
+        return
+    base = _shape(base_r)
     with lock:
         bases.append(base)
     if success_text and success_text.lower() in base["text"].lower():
@@ -1306,6 +1401,14 @@ def _attempt_worker(page: str, timeout: float, user: str, success_text: str,
             else:
                 break
             r = form.submit(user, value)
+        blocked = _blocked(r)
+        if blocked:
+            location = r.get("headers", {}).get("location", "")
+            with lock:
+                results.append((idx, value, r.get("status", 0),
+                                len(r.get("body", b"")), location, "blocked", blocked))
+            stop.set()
+            return
         hit, why = _judge(base, r, success_text, fail_text)
         location = r.get("headers", {}).get("location", "")
         with lock:
@@ -1344,6 +1447,8 @@ def _run_attempts(page: str, a, values, label: str) -> int:
     form = maker(page, a.timeout, a.user_field, a.pass_field)
     if not form.ready:
         log("err", form.error)
+        if getattr(form, "wall", ""):
+            print(style(f"  what next  {_next_step(form.wall, mode)}", DIM, GREY))
         return 1
 
     how = "direct" if mode == "direct" else "form"
@@ -1354,8 +1459,17 @@ def _run_attempts(page: str, a, values, label: str) -> int:
     carried = f"   ({len(form.hidden)} hidden field(s) carried)" if form.hidden else ""
     print(style(f"  fields   {fields}{carried}", DIM, GREY))
     if mode == "direct" and a.user and not form.user_field:
-        print(style("  note     no user field given - sending the password only",
-                    YELLOW))
+        print(style("  note     no user field given - sending the password only "
+                    "(set user field to send one)", YELLOW))
+
+    # One probe before any value is spent. A wall, a 404 or a block page is
+    # answered here, not after a thousand rejected rows.
+    probe = form.submit(a.user, "szn-wrong-" + rand_token(10))
+    wall = _blocked(probe)
+    if wall:
+        log("err", f"stopped before trying anything - {wall}")
+        print(style(f"  what next  {_next_step(wall, mode)}", DIM, GREY))
+        return 1
 
     workers = max(1, a.workers)
     lock = threading.Lock()
@@ -1373,7 +1487,7 @@ def _run_attempts(page: str, a, values, label: str) -> int:
             target=_attempt_worker,
             args=(page, a.timeout, a.user, a.success_text, a.fail_text, a.delay,
                   values, lock, counter, stop, results, bases, warnings,
-                  25, a.user_field, a.pass_field, mode),
+                  25, a.user_field, a.pass_field, mode, probe),
             daemon=True)
         t.start()
         threads.append(t)
@@ -1402,8 +1516,10 @@ def _run_attempts(page: str, a, values, label: str) -> int:
                     f"   (one deliberately wrong password)", DIM, GREY))
 
     accepted = [row for row in results if row[5] == "accepted"]
+    stopped = [row for row in results if row[5] == "blocked"]
     rows = [(str(idx), value, str(status), f"{size} B", location or "-",
-             f"accepted - {why}" if verdict else "rejected")
+             f"accepted - {why}" if verdict == "accepted"
+             else (f"blocked - {_short_block(why)}" if verdict == "blocked" else "rejected"))
             for idx, value, status, size, location, verdict, why in results]
     if rows:
         shown = rows if len(rows) <= 40 else rows[:40]
@@ -1416,18 +1532,30 @@ def _run_attempts(page: str, a, values, label: str) -> int:
         idx, value, _status, _size, _loc, _verdict, why = accepted[0]
         print(style(f"  accepted  {value!r}  on attempt {idx}  ({why})", GREEN))
     else:
-        print(style(f"  no accepted value in {len(results)} attempt(s)"
-                    f"  -  {elapsed:.1f}s", YELLOW))
-        print(style("  what next  try --success-text with a word only the logged-in "
-                    "page shows", DIM, GREY))
+        wall = stopped
+        if wall:
+            idx, _v, _s, _z, _l, _ver, why = wall[0]
+            print(style(f"  stopped   at attempt {idx} - {why}", YELLOW))
+            print(style(f"  what next  {_next_step(why, mode)}", DIM, GREY))
+        else:
+            print(style(f"  no accepted value in {len(results)} attempt(s)"
+                        f"  -  {elapsed:.1f}s", YELLOW))
+            print(style("  what next  try --success-text with a word only the logged-in "
+                        "page shows", DIM, GREY))
 
-    attempted = [row[1] for row in results]
+    attempted = [row[1] for row in results if row[1]]
     if attempted:
         analysis = [(value, str(len(value)), f"{entropy(value):.2f}", _classes(value))
                     for value in attempted[:20]]
         title = ("value analysis" if len(attempted) <= 20
                  else f"value analysis - first 20 of {len(attempted)}")
-        _report(title, analysis, ("value", "length", "entropy", "classes"))
+        # print_table, not _report: the count belongs to the attempts table
+        # above, and a second "N row(s)" under a different table reads as two
+        # results.
+        print(style(f"  {title}", BOLD, PURPLE))
+        print()
+        print_table(analysis, ("value", "length", "entropy", "classes"), gap="   ")
+        print()
 
     out = a.output or os.path.join(
         ensure_state("jobs"),
@@ -1455,15 +1583,17 @@ def _run_attempts(page: str, a, values, label: str) -> int:
         print(style(f"  saved    {out}", DIM, GREY))
     except OSError as exc:
         print(style(f"  could not save the report: {exc}", YELLOW))
-    return 0
+    return 1 if stopped else 0
 
 
 def _common_args(p, extra: str) -> None:
     """The settings both password tools share, each with a plain-word help."""
     p.add_argument("url", help="the full address of the page with the login box")
     p.add_argument("--user", default="admin",
-                   help="the account name to try (skipped if the page has no user field)")
-    p.add_argument("--user-field", default="", help="override the username field name")
+                   help="the account to try; skipped when there is no user field to send it in")
+    p.add_argument("--user-field", default="",
+                   help="the field name the account goes in; form reads it off the page, "
+                        "direct sends no account unless you name one")
     p.add_argument("--pass-field", default="", help="override the password field name")
     p.add_argument("--success-text", default="",
                    help="a word that only appears once logged in, e.g. 'logout'")
@@ -1489,7 +1619,7 @@ def _common_args(p, extra: str) -> None:
               Param("login page", "", "text",
                     "the full address, e.g. https://site.com/login"),
               Param("user name", "--user", "text",
-                    "the account to try; leave it if the page has no user field", "admin"),
+                    "the account to try; a page with no user field ignores it", "admin"),
               Param("wordlist", "--list", "text",
                     "a text file, one password per line; blank uses the built-in list"),
               Param("how many", "--count", "int",
@@ -1502,8 +1632,10 @@ def cmd_passlist(argv):
     p = _parser("passlist",
                 "Send each password from a list at one login page and report which "
                 "one is accepted. The page must hold exactly one password field.")
-    _common_args(p, "The page must have exactly one password field. A wrong "
-                    "attempt is sent first to learn what rejection looks like.")
+    _common_args(p, "The page must have exactly one password field. One wrong "
+                    "password is sent first to learn what rejection looks like; a "
+                    "block page, a 403 or a 404 stops the run right there, before "
+                    "any value is spent.")
     p.add_argument("--list", default="", help="a file, one password per line")
     p.add_argument("--count", type=int, default=50,
                    help="how many entries to try; 0 means the whole list")
@@ -1531,6 +1663,9 @@ def cmd_passlist(argv):
                     "form: read the login box and carry its hidden fields. "
                     "direct: always POST the value straight at the url, nothing read",
                     "form", ("form", "direct")),
+              Param("user field", "--user-field", "text",
+                    "the field name the account goes in; blank sends no account",
+                    when=lambda v: v.get("send as") == "direct"),
               Param("values from", "--source", "choice",
                     "random numbers, or words from a passlist", "numbers",
                     ("numbers", "passlist")),
@@ -1543,7 +1678,7 @@ def cmd_passlist(argv):
               Param("how many", "--count", "int",
                     "how many values to try; 0 means the whole list, or never stop", 100),
               Param("user name", "--user", "text",
-                    "the account to try; leave it if the page has no user field", "admin"),
+                    "the account to try; a page with no user field ignores it", "admin"),
               Param("wait between", "--delay", "float",
                     "seconds between attempts; raise it if the site throttles", 0.0),
               Param("save to", "--output", "text", "where the json report goes"),
@@ -1555,7 +1690,9 @@ def cmd_random(argv):
                 "fields; direct posts the value straight at the url.")
     _common_args(p, "form needs a page with exactly one password field. direct reads "
                     "nothing - it posts --pass-field (default: password) at the url. "
-                    "A wrong attempt is sent first to learn what rejection looks like.")
+                    "One wrong password is sent first to learn what rejection looks "
+                    "like; a block page, a 403 or a 404 stops the run right there, "
+                    "before any value is spent.")
     p.add_argument("--mode", choices=("form", "direct"), default="form",
                    help="form: parse the login box, carry its hidden fields and "
                         "follow its method. direct: always POST the value straight "
