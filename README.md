@@ -476,6 +476,9 @@ prints one red line and the rest still load, so a half-written module never brea
 ```
 szn.py                 core: banner, renderer, registry, TUI, scrape, base tools
 szn.bat                launcher (py -3, falls back to python)
+VERSION                the version the boot screen compares against GitHub
+pyproject.toml         packaging: console script `szn`, version read from VERSION
+MANIFEST.in            what the sdist carries (modules/, VERSION, szn.bat)
 modules/__init__.py    package marker
 modules/common.py      shared HTTP / state / wordlist / table helpers
 modules/pc.py          Windows endpoint modules
@@ -487,6 +490,21 @@ modules/scan.py        full-scan: edge, bypass ladder, ports, surface, probes
 ```
 
 State written by the MISC tools lives under `%USERPROFILE%\.szn\` — `payloads/`, `pocs/`,
-`labs/`, `exec/`, and `settings.json`.
+`labs/`, `exec/`, `jobs/`, `update.json`, and `settings.json`.
+
+## Packaging
+
+`pyproject.toml` declares one module (`szn`) and one package (`modules`), reads the version
+out of `VERSION`, and installs `szn` as a console script. Three ways to get it:
+
+```
+python -m pip install .                                  # from a clone
+python -m pip install git+https://github.com/szndxyz/szn-tools.git
+python -m pip install szn-tools                          # once it is uploaded
+```
+
+To build the artifacts yourself: `python -m pip install build && python -m build`, which
+leaves a wheel and an sdist in `dist/`. Uploading is `python -m twine upload dist/*` with a
+PyPI token in `~/.pypirc` or `TWINE_PASSWORD`.
 
 
