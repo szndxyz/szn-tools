@@ -1469,15 +1469,24 @@ def cmd_passlist(argv):
 
 
 @register("random", "website",
-          "try random numbers of one length against one login page",
-          "szn random <url> [--length 6] [--count 100] [--user admin] [--output file]",
+          "try random numbers, or a passlist, against one login page",
+          "szn random <url> [--source numbers|passlist] [--length 6] [--list file] "
+          "[--count 100] [--user admin] [--output file]",
           aliases=("randbf", "numbf"),
           params=(
               Param("login page", "", "text",
                     "the full address, e.g. https://site.com/login"),
-              Param("length", "--length", "int", "how many digits each password has", 6),
+              Param("values from", "--source", "choice",
+                    "random numbers, or words from a passlist", "numbers",
+                    ("numbers", "passlist")),
+              Param("length", "--length", "int",
+                    "how many digits each number has", 6,
+                    when=lambda v: v.get("values from") != "passlist"),
+              Param("wordlist", "--list", "text",
+                    "a text file, one password per line; blank uses the built-in list",
+                    when=lambda v: v.get("values from") == "passlist"),
               Param("how many", "--count", "int",
-                    "how many random numbers to try; 0 never stops", 100),
+                    "how many values to try; 0 means the whole list, or never stop", 100),
               Param("user name", "--user", "text",
                     "the account to try; leave it if the page has no user field", "admin"),
               Param("wait between", "--delay", "float",
@@ -1486,17 +1495,33 @@ def cmd_passlist(argv):
           ))
 def cmd_random(argv):
     p = _parser("random",
-                "Generate random numbers of one length and send each at one login "
-                "page. The page must hold exactly one password field.")
-    _common_args(p, "Every value is digits only, of --length. The page must have "
-                    "exactly one password field.")
-    p.add_argument("--length", type=int, default=6, help="digits per password")
+                "Ask which values to try - random numbers of one length, or the lines "
+                "of a passlist - then send each at one login page. The page must hold "
+                "exactly one password field.")
+    _common_args(p, "The page must have exactly one password field. A wrong attempt "
+                    "is sent first to learn what rejection looks like.")
+    p.add_argument("--source", choices=("numbers", "passlist"), default="numbers",
+                   help="numbers: random digits only. passlist: the lines of a list")
+    p.add_argument("--length", type=int, default=6,
+                   help="digits per password (numbers only)")
+    p.add_argument("--list", default="",
+                   help="a file, one password per line (passlist only)")
     p.add_argument("--count", type=int, default=100,
-                   help="how many numbers to try; 0 never stops")
+                   help="how many values to try; 0 means the whole list, or never stop")
     a = p.parse_args(argv)
 
     length = max(1, a.length)
     limit = max(0, a.count)
+
+    if a.source == "passlist":
+        values = lines_from(a.list, COMMON_PASSWORDS) if a.list else list(COMMON_PASSWORDS)
+        if limit:
+            values = values[:limit]
+        if not values:
+            log("err", "that list is empty - nothing to try")
+            return 1
+        return _run_attempts(norm_url(a.url), a, iter(values),
+                             f"passlist ({len(values)} value(s))")
 
     def gen():
         made = 0

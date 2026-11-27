@@ -51,7 +51,7 @@ from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from typing import Callable
 
-VERSION = "1.13.0"
+VERSION = "1.14.0"
 
 # Where this build lives. The boot screen asks for the VERSION file once every
 # 12 hours and says so when GitHub has a newer one; `szn update` does the same
@@ -371,6 +371,7 @@ class Param:
     help: str = ""
     default: object = None
     choices: tuple[str, ...] = ()
+    when: object = None         # callable(answers) -> bool; None always asks
 
     def label(self) -> str:
         return self.word
@@ -380,7 +381,7 @@ class Param:
         if self.help:
             bits.append(self.help)
         if self.kind == "choice" and self.choices:
-            bits.append("one of: " + ", ".join(self.choices))
+            bits.append("type the number or the word")
         if self.kind == "switch":
             bits.append("y or n")
         if self.default not in (None, "", False):
@@ -2622,6 +2623,7 @@ class TUI:
         self.blink = 0
         self.first = True
         self.form: list[Param] = []
+        self.all_form: list[Param] = []
         self.form_i = 0
         self.form_vals: dict[str, object] = {}
         self.form_note = ""
@@ -2844,6 +2846,14 @@ class TUI:
                 text = label + style(" › ", GREY) + style("", GREY)
             out.append(center(text, cols))
 
+        if cur is not None and cur.kind == "choice" and cur.choices:
+            parts = []
+            for n, name in enumerate(cur.choices, 1):
+                parts.append(style(f"{n} {name}", CYAN if name == cur.default else GREY))
+            out.append("")
+            for line in wrap_ansi("   ".join(parts), max(8, cols - 4)):
+                out.append(center(line, cols))
+
         if cur is not None and cur.hint():
             out.append("")
             for line in wrap_ansi(style(cur.hint(), DIM, GREY), max(8, cols - 4)):
@@ -2998,11 +3008,13 @@ class TUI:
         params = params_for(name) if name in TOOLS else ()
         if params:
             self.form = list(params)
+            self.all_form = list(params)
             self.form_i = 0
             self.form_vals = {}
             self.mode = "form"
         else:
             self.form = []
+            self.all_form = []
             self.mode = "input"
 
     # -- guided settings ---------------------------------------------------
@@ -3029,11 +3041,15 @@ class TUI:
                 return
         elif param.kind == "choice":
             low = raw.lower()
-            if param.choices and low not in [c.lower() for c in param.choices]:
-                self.form_note = f"{param.word} is one of: {', '.join(param.choices)}"
+            names = [c.lower() for c in param.choices]
+            if param.choices and low.isdigit() and 1 <= int(low) <= len(param.choices):
+                value = param.choices[int(low) - 1]
+            elif param.choices and low not in names:
+                self.form_note = (f"{param.word} is one of: {', '.join(param.choices)}"
+                                  " - type the number or the word")
                 return
-            value = param.choices[[c.lower() for c in param.choices].index(low)] \
-                if param.choices else low
+            else:
+                value = param.choices[names.index(low)] if param.choices else low
         elif param.kind == "switch":
             low = raw.lower()
             if low in ("y", "yes", "true", "1", "on"):
@@ -3049,10 +3065,34 @@ class TUI:
         self.form_vals[param.word] = value
         self.buffer = ""
         self.form_note = ""
-        if self.form_i + 1 >= len(self.form):
+        self._fit_form(param)
+        if self.form_i >= len(self.form):
             self._run_form()
-        else:
-            self.form_i += 1
+
+    def _pos(self, param: Param) -> int:
+        for i, p in enumerate(self.all_form):
+            if p is param:
+                return i
+        return len(self.all_form)
+
+    def _fit_form(self, after: Param | None = None) -> None:
+        """Rebuild the live questions from every declared one.
+
+        A setting whose `when` says it does not apply is dropped, but the full
+        list is kept, so an answer given later can bring it back.
+        """
+        source = self.all_form or self.form
+        kept = [p for p in source if p.when is None or p.when(self.form_vals)]
+        self.form = kept
+        if after is None:
+            self.form_i = min(self.form_i, max(0, len(kept) - 1))
+            return
+        mark = self._pos(after)
+        self.form_i = len(kept)
+        for i, p in enumerate(kept):
+            if self._pos(p) > mark:
+                self.form_i = i
+                break
 
     def _form_argv(self) -> list[str]:
         """Answered settings as a command line: positionals first, then flags."""
