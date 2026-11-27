@@ -24,7 +24,7 @@ szn
 Two ways in, both stdlib-only:
 
 ```bat
-pip install szn-tools        # once it is on PyPI, puts szn on PATH
+pip install szn-tools        # from PyPI, puts szn on PATH
 pip install git+https://github.com/szndxyz/szn-tools.git
 pip install .                # from a clone
 ```
@@ -500,7 +500,7 @@ out of `VERSION`, and installs `szn` as a console script. Three ways to get it:
 ```
 python -m pip install .                                  # from a clone
 python -m pip install git+https://github.com/szndxyz/szn-tools.git
-python -m pip install szn-tools                          # once it is uploaded
+python -m pip install szn-tools                          # from PyPI
 ```
 
 To build the artifacts yourself: `python -m pip install build && python -m build`, which
