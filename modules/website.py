@@ -1481,7 +1481,7 @@ def cmd_passlist(argv):
                     ("numbers", "passlist")),
               Param("length", "--length", "int",
                     "how many digits each number has", 6,
-                    when=lambda v: v.get("values from") != "passlist"),
+                    when=lambda v: v.get("values from") == "numbers"),
               Param("wordlist", "--list", "text",
                     "a text file, one password per line; blank uses the built-in list",
                     when=lambda v: v.get("values from") == "passlist"),
