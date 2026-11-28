@@ -1449,7 +1449,75 @@ def _tokenised(form) -> bool:
                for name in getattr(form, "hidden", ()))
 
 
-def _run_attempts(page: str, a, values, label: str) -> int:
+# ------------------------------------------- what has already been tried ----
+
+
+def _seen_path(page: str, length: int) -> str:
+    """One file per target and digit count, so a re-run never repeats a number.
+
+    The port is part of the key: two services on one host are two targets, and
+    a number spent against one says nothing about the other.
+    """
+    parts = urllib.parse.urlsplit(page)
+    host = (parts.hostname or "target").replace(":", "_")
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    return os.path.join(ensure_state("seen"), f"{host}-{port}-{length}digit.txt")
+
+
+def _load_seen(path: str) -> set[str]:
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return {line.strip() for line in fh if line.strip()}
+    except OSError:
+        return set()
+
+
+def _remember(path: str, values) -> None:
+    """Append what was actually sent.
+
+    Only attempted values are written: a run that stops early has drawn numbers
+    it never sent, and burning those would cost the next run real attempts.
+    """
+    values = [value for value in values if value]
+    if not values:
+        return
+    try:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        with open(path, "a", encoding="utf-8", newline="\n") as fh:
+            for value in values:
+                fh.write(value + "\n")
+    except OSError:
+        pass
+
+
+def _fresh_number(space: int, length: int, used: set) -> str:
+    """A number that is not in `used`, drawn at random.
+
+    Random first, then walk forward from the draw until a free slot turns up.
+    A plain retry loop crawls once most of a short space is taken - length 1
+    with nine of ten numbers already used would spin for a long time.
+    """
+    n = secrets.randbelow(space)
+    for _ in range(space):
+        value = str(n).zfill(length)
+        if value not in used:
+            return value
+        n += 1
+        if n >= space:
+            n = 0
+    return ""
+
+
+def _write_lines(path: str, rows) -> None:
+    """One `[value] accepted` line per attempt - readable in any editor."""
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(path, "w", encoding="utf-8", newline="\n") as fh:
+        for value, verdict in rows:
+            fh.write(f"[{value}] {verdict}\n")
+
+
+def _run_attempts(page: str, a, values, label: str, remember=None,
+                  note: str = "") -> int:
     """Shared body of both tools: build the request, run the values, report."""
     mode = getattr(a, "mode", "form")
     maker = DirectPage if mode == "direct" else LoginPage
@@ -1470,6 +1538,8 @@ def _run_attempts(page: str, a, values, label: str) -> int:
     if mode == "direct" and a.user and not form.user_field:
         print(style("  note     no user field given - sending the password only "
                     "(set user field to send one)", YELLOW))
+    if note:
+        print(style(f"  note     {note}", DIM, GREY))
 
     # One probe before any value is spent. A wall, a 404 or a block page is
     # answered here, not after a thousand rejected rows.
@@ -1552,10 +1622,15 @@ def _run_attempts(page: str, a, values, label: str) -> int:
     print(style(f"  tried     {tried} value(s) in {elapsed:.1f}s  -  {rate:,.0f}/s",
                 DIM, GREY))
 
+    # What was sent, in the order it was sent, one line each. format:
+    #   [123456] not accepted
+    #   [654321] accepted
+    rows = [(value, "accepted" if verdict == "accepted" else "not accepted")
+            for _idx, value, _st, _sz, _loc, verdict, _why in results]
     out = a.output or os.path.join(
         ensure_state("jobs"),
         f"{label.split()[0]}-{urllib.parse.urlsplit(page).hostname or 'target'}"
-        f"-{now_stamp()}.json")
+        f"-{now_stamp()}.txt")
     payload = {
         "target": page,
         "method": form.method,
@@ -1573,8 +1648,13 @@ def _run_attempts(page: str, a, values, label: str) -> int:
                      "size": size, "redirect": location, "verdict": verdict,
                      "why": why} for idx, value, status, size, location, verdict, why in results],
     }
+    if remember is not None:
+        remember([row[1] for row in results])
     try:
-        write_json(out, payload)
+        if out.lower().endswith(".json"):
+            write_json(out, payload)
+        else:
+            _write_lines(out, rows)
         print(style(f"  saved    {out}", DIM, GREY))
     except OSError as exc:
         print(style(f"  could not save the report: {exc}", YELLOW))
@@ -1600,7 +1680,9 @@ def _common_args(p, extra: str) -> None:
                    help="how many attempts run at the same time (default 8; "
                         "lower it to 1 if the site starts throttling)")
     p.add_argument("--timeout", type=float, default=8.0, help="seconds per request")
-    p.add_argument("--output", default="", help="where to save the json report")
+    p.add_argument("--output", default="",
+                   help="where to save the report; a path ending in .json saves json, "
+                        "anything else saves one '[value] accepted' line per attempt")
     p.add_argument("--yes", action="store_true", help="accepted for compatibility")
     p.add_argument("--force", action="store_true", help="accepted for compatibility")
     if extra:
@@ -1685,7 +1767,9 @@ def cmd_passlist(argv):
               Param("at a time", "--workers", "int",
                     "how many attempts run at once; 8 is the default, 1 is one "
                     "at a time", 8),
-              Param("save to", "--output", "text", "where the json report goes"),
+              Param("save to", "--output", "text",
+                    "where the report goes; a .json path saves json, anything "
+                    "else saves one '[value] accepted' line per attempt"),
           ))
 def cmd_random(argv):
     p = _parser("random",
@@ -1713,6 +1797,7 @@ def cmd_random(argv):
 
     length = max(1, a.length)
     limit = max(0, a.count)
+    target = norm_url(a.url)
 
     if a.source == "passlist":
         values = lines_from(a.list, COMMON_PASSWORDS) if a.list else list(COMMON_PASSWORDS)
@@ -1721,22 +1806,36 @@ def cmd_random(argv):
         if not values:
             log("err", "that list is empty - nothing to try")
             return 1
-        return _run_attempts(norm_url(a.url), a, iter(values),
+        return _run_attempts(target, a, iter(values),
                              f"passlist ({len(values)} value(s))")
 
+    seen_path = _seen_path(target, length)
+    taken = _load_seen(seen_path)
+    space = 10 ** length
+    if len(taken) >= space:
+        log("err", f"every {space:,} {length}-digit number has already been tried "
+                   f"against this target - use a longer --length, or a different target")
+        return 1
+
     def gen():
-        # One draw per value instead of one per digit, and never the same value
-        # twice: a repeat is a wasted attempt, and a short length used to spend
-        # most of a run resending numbers already tried.
-        space = 10 ** length
-        seen: set[str] = set()
-        while (limit == 0 or len(seen) < limit) and len(seen) < space:
-            value = str(secrets.randbelow(space)).zfill(length)
-            if value in seen:
-                continue
-            seen.add(value)
+        # Never the same number twice, and not across runs either: every value
+        # that is actually sent lands in a per-target file, and the next run
+        # picks up where this one stopped instead of resending the first
+        # hundred numbers.
+        used = set(taken)
+        made = 0
+        while limit == 0 or made < limit:
+            value = _fresh_number(space, length, used)
+            if not value:
+                return
+            used.add(value)
+            made += 1
             yield value
 
+    note = (f"{len(taken):,} number(s) already tried against this target - skipped"
+            if taken else "")
     scope = f"{limit} value(s)" if limit else "until stopped"
-    return _run_attempts(norm_url(a.url), a, gen(),
-                         f"random {length}-digit ({scope})")
+    return _run_attempts(target, a, gen(),
+                         f"random {length}-digit ({scope})",
+                         remember=lambda vals: _remember(seen_path, vals),
+                         note=note)
