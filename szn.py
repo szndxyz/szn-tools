@@ -15,41 +15,58 @@
 from __future__ import annotations
 
 import argparse
-import concurrent.futures
 import contextlib
-import ctypes
-import csv
-import difflib
-import gzip
-import hashlib
-import http.client
-import http.cookiejar
-import io
 import importlib
+import io
 import json
 import os
-import platform
 import re
-import secrets
 import shlex
-import shutil
-import socket
-import ssl
 import string
-import subprocess
 import sys
-import tempfile
 import threading
 import time
-import urllib.error
-import urllib.parse
-import urllib.request
-import uuid as uuidlib
-import zipfile
 import zlib
 from dataclasses import dataclass, field
-from html.parser import HTMLParser
-from typing import Callable
+
+
+class _Lazy:
+    """Module imported on the first attribute hit - keeps startup off the disk."""
+
+    __slots__ = ("_name", "_mod")
+
+    def __init__(self, name: str) -> None:
+        self._name = name
+        self._mod = None
+
+    def __getattr__(self, attr: str) -> object:
+        mod = self._mod
+        if mod is None:
+            mod = self._mod = importlib.import_module(self._name)
+        return getattr(mod, attr)
+
+
+class _LazyNS:
+    """Dotted access for a namespace package: urllib.parse.quote."""
+
+    __slots__ = ("_attrs",)
+
+    def __init__(self, **attrs: object) -> None:
+        self._attrs = attrs
+
+    def __getattr__(self, attr: str) -> object:
+        try:
+            return self._attrs[attr]
+        except KeyError:
+            raise AttributeError(attr) from None
+
+
+ctypes = _Lazy("ctypes")
+hashlib = _Lazy("hashlib")
+secrets = _Lazy("secrets")
+socket = _Lazy("socket")
+ssl = _Lazy("ssl")
+urllib = _LazyNS(parse=_Lazy("urllib.parse"))
 
 VERSION = "1.14.0"
 
@@ -584,6 +601,7 @@ def params_for(name: str) -> tuple[Param, ...]:
     the usage string, which already carries every flag and its default - so a
     new tool gets a working form the moment it is registered.
     """
+    ensure_modules()
     tool = TOOLS.get(name)
     if tool is None:
         return ()
@@ -742,6 +760,7 @@ def _update_cache() -> str:
 
 def latest_version(timeout: float = 4.0) -> str:
     """The VERSION file on the repo's main branch: first line, plain text."""
+    import urllib.request
     request = urllib.request.Request(UPDATE_RAW,
                                      headers={"User-Agent": "szn-tools/" + VERSION})
     with urllib.request.urlopen(request, timeout=timeout) as resp:
@@ -796,6 +815,10 @@ def probe_update() -> str:
 @register("update", "misc", "check GitHub for a newer build and install it",
           "szn update [--install]")
 def cmd_update(argv):
+    import shutil
+    import tempfile
+    import urllib.request
+    import zipfile
     p = _parser("update", "Compare this build with the latest on GitHub.")
     p.add_argument("--install", action="store_true", help="download and unpack the latest build")
     a = p.parse_args(argv)
@@ -1107,6 +1130,7 @@ def _parse_ports(spec: str) -> list[int]:
 
 @register("portscan", "vuln", "threaded TCP connect scan", "szn portscan <host> [-p 1-1024] [--top]")
 def cmd_portscan(argv):
+    import concurrent.futures
     p = _parser("portscan", "Threaded TCP connect scan against a host you control.")
     p.add_argument("host")
     p.add_argument("-p", "--ports", help="range or list: 1-1024, 22,80,443")
@@ -1190,6 +1214,8 @@ def cmd_dns(argv):
 
 @register("http", "website", "raw request, status + headers", "szn http <url> [-X GET] [-H 'k: v'] [-i]")
 def cmd_http(argv):
+    import urllib.error
+    import urllib.request
     p = _parser("http", "Issue one HTTP request and print status, headers and optionally the body.")
     p.add_argument("url")
     p.add_argument("-X", "--method", default="GET")
@@ -1234,6 +1260,7 @@ def cmd_http(argv):
 
 @register("ping", "website", "ICMP echo via system ping", "szn ping <host> [-c 4]")
 def cmd_ping(argv):
+    import subprocess
     p = _parser("ping", "Shell out to the platform ping binary and print its output.")
     p.add_argument("host")
     p.add_argument("-c", "--count", type=int, default=4)
@@ -1252,6 +1279,7 @@ def cmd_ping(argv):
 
 @register("ip", "website", "local interfaces, public egress", "szn ip [--public]")
 def cmd_ip(argv):
+    import urllib.request
     p = _parser("ip", "List local addresses; --public asks an external echo service.")
     p.add_argument("--public", action="store_true")
     a = p.parse_args(argv)
@@ -1308,6 +1336,7 @@ def cmd_passgen(argv):
 
 @register("uuid", "misc", "uuid4 batch", "szn uuid [-n 5] [--upper] [--no-dash]")
 def cmd_uuid(argv):
+    import uuid
     p = _parser("uuid", "Print N random UUIDv4 values.")
     p.add_argument("-n", "--count", type=int, default=1)
     p.add_argument("--upper", action="store_true")
@@ -1315,7 +1344,7 @@ def cmd_uuid(argv):
     a = p.parse_args(argv)
 
     for _ in range(max(1, a.count)):
-        value = str(uuidlib.uuid4())
+        value = str(uuid.uuid4())
         if a.no_dash:
             value = value.replace("-", "")
         print(value.upper() if a.upper else value)
@@ -1390,6 +1419,7 @@ def _uptime() -> str | None:
 
 def boot_rows() -> list[tuple[str, str]]:
     """The short system panel shown on the startup screen."""
+    import platform
     rows = [
         ("os", f"{platform.system()} {platform.release()} ({platform.machine()})"),
         ("host", socket.gethostname()),
@@ -1404,6 +1434,8 @@ def boot_rows() -> list[tuple[str, str]]:
 
 @register("sysinfo", "pc", "host, cpu, ram, disk", "szn sysinfo")
 def cmd_sysinfo(argv):
+    import shutil
+    import platform
     _parser("sysinfo", "Snapshot of the machine this shell is running on.").parse_args(argv)
 
     rows = [
@@ -1435,6 +1467,8 @@ def cmd_sysinfo(argv):
 
 @register("ps", "pc", "running processes", "szn ps [--grep term] [-n 40]")
 def cmd_ps(argv):
+    import csv
+    import subprocess
     p = _parser("ps", "List processes with pid, name and memory where available.")
     p.add_argument("--grep", help="filter by name substring")
     p.add_argument("-n", "--limit", type=int, default=0, help="0 = every process")
@@ -1514,7 +1548,15 @@ ASSET_EXT = {
 
 PAGE_EXT = {"", ".html", ".htm", ".php", ".asp", ".aspx", ".jsp", ".xhtml"}
 
-_COOKIE_JAR = http.cookiejar.CookieJar()
+_COOKIE_JAR = None      # built on first request: http.cookiejar costs ~60 ms
+
+
+def _cookie_jar():
+    global _COOKIE_JAR
+    if _COOKIE_JAR is None:
+        import http.cookiejar
+        _COOKIE_JAR = http.cookiejar.CookieJar()
+    return _COOKIE_JAR
 
 
 class _Retry(Exception):
@@ -1542,6 +1584,7 @@ class Fetched:
 
     @property
     def size(self) -> int:
+        import shutil
         return len(self.body)
 
     @property
@@ -1558,6 +1601,7 @@ def _swap_scheme(url: str) -> str:
 
 
 def _decompress(raw: bytes, headers: dict[str, str]) -> bytes:
+    import gzip
     enc = headers.get("content-encoding", "").lower()
     try:
         if "gzip" in enc:
@@ -1601,6 +1645,8 @@ def _http_label(version: int | None) -> str:
 
 def _request(url: str, ua: str, timeout: float, insecure: bool,
              extra: dict[str, str]) -> tuple[int, str, dict, bytes, int, str]:
+    import urllib.error
+    import urllib.request
     ctx = ssl._create_unverified_context() if insecure else ssl.create_default_context()
     headers = {
         "User-Agent": ua,
@@ -1615,7 +1661,7 @@ def _request(url: str, ua: str, timeout: float, insecure: bool,
     req = urllib.request.Request(url, headers=headers)
     opener = urllib.request.build_opener(
         urllib.request.HTTPSHandler(context=ctx),
-        urllib.request.HTTPCookieProcessor(_COOKIE_JAR),
+        urllib.request.HTTPCookieProcessor(_cookie_jar()),
     )
     try:
         with opener.open(req, timeout=timeout) as resp:
@@ -1636,6 +1682,8 @@ def _request(url: str, ua: str, timeout: float, insecure: bool,
 def _curl_get(url: str, timeout: float, ua: str, extra: dict[str, str],
               insecure: bool = False) -> Fetched | None:
     """Last resort: the system curl, which negotiates HTTP/2 and TLS quirks urllib can't."""
+    import shutil
+    import subprocess
     exe = shutil.which("curl")
     if not exe:
         return None
@@ -1686,6 +1734,8 @@ def fetch(url: str, *, timeout: float = 15.0, ua_index: int = 0,
     Each lever has its own budget so a redirecting host can't eat the UA retries
     and a bot wall can't eat the redirects.
     """
+    import urllib.error
+    import http.client
     notes: list[str] = []
     if "://" not in url:
         url = "https://" + url
@@ -1773,101 +1823,119 @@ def tls_info(host: str, port: int = 443, timeout: float = 8.0) -> dict[str, str]
         return None
 
 
-class _Scan(HTMLParser):
-    """One pass over the markup: refs, meta, scripts, inline blocks, form targets."""
+_SCAN_CLS: object = None
 
-    def __init__(self) -> None:
-        super().__init__(convert_charrefs=True)
-        self.title = ""
-        self.generator = ""
-        self.metas: list[tuple[str, str]] = []
-        self.links: list[str] = []
-        self.scripts: list[str] = []
-        self.refs: set[str] = set()
-        self.inline: list[str] = []
-        self.forms = 0
-        self.comments: list[str] = []
-        self._tag: str | None = None
-        self._buf: list[str] = []
-        self._in_title = False
-        self._svg = 0
 
-    # -- parser hooks ------------------------------------------------------
-    def handle_starttag(self, tag, attrs):
-        a = {k.lower(): (v or "") for k, v in attrs}
-        if tag == "meta":
-            name = (a.get("name") or a.get("property") or "").lower()
-            content = a.get("content", "")
-            if name:
-                self.metas.append((name, content))
-                if name == "generator":
-                    self.generator = content
-        elif tag == "link":
-            href = a.get("href", "")
-            if href:
-                self.links.append(href)
-                self.refs.add(href)
-        elif tag == "script":
-            src = a.get("src", "")
-            if src:
-                self.scripts.append(src)
-                self.refs.add(src)
-            self._tag = "script"
-            self._buf = []
-        elif tag == "style":
-            self._tag = "style"
-            self._buf = []
-        elif tag == "title":
-            # only the document title: inline SVG icon labels also use <title>
-            if not self._svg and not self.title:
-                self._in_title = True
-                self._buf = []
-        elif tag == "svg":
-            self._svg += 1
-        elif tag == "form":
-            self.forms += 1
-            if a.get("action"):
-                self.refs.add(a["action"])
-        for key in ("src", "data-src", "data-lazy-src", "poster", "data-original"):
-            if a.get(key):
-                self.refs.add(a[key])
-        if a.get("srcset"):
-            for part in a["srcset"].split(","):
-                candidate = part.strip().split(" ")[0]
-                if candidate:
-                    self.refs.add(candidate)
-        if a.get("style") and "url(" in a["style"]:
-            self.refs.update(_css_urls(a["style"]))
-        if a.get("href") and tag in ("a", "area"):
-            self.refs.add(a["href"])
+def _scan_cls() -> type:
+    """Build the markup parser on first use - html.parser costs ~12 ms at import."""
+    global _SCAN_CLS
+    if _SCAN_CLS is not None:
+        return _SCAN_CLS  # type: ignore[return-value]
+    from html.parser import HTMLParser
 
-    def handle_startendtag(self, tag, attrs):
-        self.handle_starttag(tag, attrs)
-        if tag in ("script", "style"):
-            self._tag = None
-            self._buf = []
+    class _Scan(HTMLParser):
+        """One pass over the markup: refs, meta, scripts, inline blocks, form targets."""
 
-    def handle_data(self, data):
-        if self._tag in ("script", "style"):
-            self._buf.append(data)
-        elif self._in_title:
-            self._buf.append(data)
-
-    def handle_comment(self, data):
-        if len(self.comments) < 200:
-            self.comments.append(data)
-
-    def handle_endtag(self, tag):
-        if tag in ("script", "style") and self._tag == tag:
-            self.inline.append("".join(self._buf))
-            self._tag = None
-            self._buf = []
-        elif tag == "title" and self._in_title:
+        def __init__(self) -> None:
+            super().__init__(convert_charrefs=True)
+            self.title = ""
+            self.generator = ""
+            self.metas: list[tuple[str, str]] = []
+            self.links: list[str] = []
+            self.scripts: list[str] = []
+            self.refs: set[str] = set()
+            self.inline: list[str] = []
+            self.forms = 0
+            self.comments: list[str] = []
+            self._tag: str | None = None
+            self._buf: list[str] = []
             self._in_title = False
-            self.title = " ".join("".join(self._buf).split())
-            self._buf = []
-        elif tag == "svg" and self._svg:
-            self._svg -= 1
+            self._svg = 0
+
+        # -- parser hooks ------------------------------------------------------
+        def handle_starttag(self, tag, attrs):
+            a = {k.lower(): (v or "") for k, v in attrs}
+            if tag == "meta":
+                name = (a.get("name") or a.get("property") or "").lower()
+                content = a.get("content", "")
+                if name:
+                    self.metas.append((name, content))
+                    if name == "generator":
+                        self.generator = content
+            elif tag == "link":
+                href = a.get("href", "")
+                if href:
+                    self.links.append(href)
+                    self.refs.add(href)
+            elif tag == "script":
+                src = a.get("src", "")
+                if src:
+                    self.scripts.append(src)
+                    self.refs.add(src)
+                self._tag = "script"
+                self._buf = []
+            elif tag == "style":
+                self._tag = "style"
+                self._buf = []
+            elif tag == "title":
+                # only the document title: inline SVG icon labels also use <title>
+                if not self._svg and not self.title:
+                    self._in_title = True
+                    self._buf = []
+            elif tag == "svg":
+                self._svg += 1
+            elif tag == "form":
+                self.forms += 1
+                if a.get("action"):
+                    self.refs.add(a["action"])
+            for key in ("src", "data-src", "data-lazy-src", "poster", "data-original"):
+                if a.get(key):
+                    self.refs.add(a[key])
+            if a.get("srcset"):
+                for part in a["srcset"].split(","):
+                    candidate = part.strip().split(" ")[0]
+                    if candidate:
+                        self.refs.add(candidate)
+            if a.get("style") and "url(" in a["style"]:
+                self.refs.update(_css_urls(a["style"]))
+            if a.get("href") and tag in ("a", "area"):
+                self.refs.add(a["href"])
+
+        def handle_startendtag(self, tag, attrs):
+            self.handle_starttag(tag, attrs)
+            if tag in ("script", "style"):
+                self._tag = None
+                self._buf = []
+
+        def handle_data(self, data):
+            if self._tag in ("script", "style"):
+                self._buf.append(data)
+            elif self._in_title:
+                self._buf.append(data)
+
+        def handle_comment(self, data):
+            if len(self.comments) < 200:
+                self.comments.append(data)
+
+        def handle_endtag(self, tag):
+            if tag in ("script", "style") and self._tag == tag:
+                self.inline.append("".join(self._buf))
+                self._tag = None
+                self._buf = []
+            elif tag == "title" and self._in_title:
+                self._in_title = False
+                self.title = " ".join("".join(self._buf).split())
+                self._buf = []
+            elif tag == "svg" and self._svg:
+                self._svg -= 1
+
+    _SCAN_CLS = _Scan
+    return _Scan
+
+
+def _scan() -> object:
+    """One parser instance; the class is built once."""
+    return _scan_cls()()
 
 
 def _css_urls(text: str) -> set[str]:
@@ -2225,6 +2293,8 @@ def _crawl(start: Fetched, scan: _Scan, out_dir: str, *, depth: int, limit: int,
            workers: int, delay: float, any_origin: bool, timeout: float,
            insecure: bool, extra: dict[str, str]) -> list[tuple[str, int, str, int]]:
     """Mirror pages and assets under out_dir. Returns (url, status, path, bytes)."""
+    import concurrent.futures
+    import urllib.request
     split = urllib.parse.urlsplit(start.url)
     host = split.netloc
     origin = f"{split.scheme}://{host}"
@@ -2265,7 +2335,7 @@ def _crawl(start: Fetched, scan: _Scan, out_dir: str, *, depth: int, limit: int,
         """Refs out of a fetched HTML page or stylesheet."""
         if "css" in page.headers.get("content-type", ""):
             return [u for u in (_norm(base, r) for r in _css_urls(page.text)) if u]
-        sub = _Scan()
+        sub = _scan()
         try:
             sub.feed(page.text)
         except Exception:
@@ -2341,6 +2411,8 @@ def _crawl(start: Fetched, scan: _Scan, out_dir: str, *, depth: int, limit: int,
           "full source + the target's tech versions",
           "szn scrape <url> [--tech] [-o file] [--crawl dir] [--depth N] [--max N]")
 def cmd_scrape(argv):
+    import csv
+    import urllib.request
     p = _parser("scrape",
                 "Pull a site's full source, fingerprint the versions it runs, mirror every asset.")
     p.add_argument("url")
@@ -2370,7 +2442,7 @@ def cmd_scrape(argv):
         log("err", f"fetch failed: {exc}")
         return 1
 
-    scan = _Scan()
+    scan = _scan()
     try:
         scan.feed(page.text)
     except Exception as exc:
@@ -2514,6 +2586,7 @@ class Console:
 
     def size(self) -> tuple[int, int]:
         try:
+            import shutil
             s = shutil.get_terminal_size()
             return max(40, s.columns), max(12, s.lines)
         except Exception:
@@ -2605,6 +2678,7 @@ class TUI:
     TAB_GAP = 5
 
     def __init__(self, console: Console, status: str = "") -> None:
+        ensure_modules()
         self.c = console
         self.phase = 0.0
         self.tab_i = 0
@@ -2998,6 +3072,7 @@ class TUI:
         self.status = "saved"
 
     def _open(self) -> None:
+        ensure_modules()
         name = self._selected()
         if not name:
             return
@@ -3329,6 +3404,7 @@ class TUI:
 # ---------------------------------------------------------------- menu -------
 
 def render_menu(inner: int = 66) -> str:
+    ensure_modules()
     lines: list[str] = []
     for group in GROUP_ORDER:
         items = [t for t in TOOLS.values() if t.group == group and t.name not in HIDDEN_IN_TUI]
@@ -3421,6 +3497,7 @@ def ensure_on_path() -> str:
 # ---------------------------------------------------------------- shell ------
 
 def resolve(name: str) -> str | None:
+    ensure_modules()
     if name in TOOLS:
         return name
     if name in ALIASES:
@@ -3429,6 +3506,7 @@ def resolve(name: str) -> str | None:
 
 
 def run_tool(name: str, argv: list[str]) -> int:
+    ensure_modules()
     tool = TOOLS[name]
     try:
         result = tool.fn(argv)
@@ -3455,12 +3533,14 @@ def run_tool(name: str, argv: list[str]) -> int:
 
 def print_centered(text: str) -> None:
     """Centre every line on the terminal axis (used by the plain fallbacks)."""
+    import shutil
     cols = shutil.get_terminal_size().columns
     for line in text.splitlines():
         print(" " * max(0, (cols - width(line)) // 2) + line)
 
 
 def usage() -> str:
+    ensure_modules()
     return (
         f"{style('SZN Tools', BOLD, PINK)} {VERSION}\n\n"
         f"  tabs  {style(' · '.join(GROUP_TITLE[t] for t in TABS), PURPLE)}\n\n"
@@ -3506,11 +3586,24 @@ def load_modules() -> list[str]:
     return loaded
 
 
-MODULES = load_modules()
+MODULES: list[str] = []
+
+
+def ensure_modules() -> list[str]:
+    """Load the tool modules once, the first time something needs the registry.
+
+    `szn --version` and a bare `szn` on a non-tty never call this, so they skip
+    the whole import of every module - which is most of the startup cost.
+    """
+    global MODULES
+    if not MODULES:
+        MODULES = load_modules()
+    return MODULES
 
 
 def main(argv: list[str] | None = None) -> int:
     global USE_COLOR
+    import difflib
 
     if os.name == "nt":
         try:
@@ -3520,6 +3613,13 @@ def main(argv: list[str] | None = None) -> int:
             pass
 
     args = list(sys.argv[1:] if argv is None else argv)
+
+    # Fast path. No settings, no console setup, no path check, no modules:
+    # `szn --version` should not pay for a toolbench it will not use.
+    if len(args) == 1 and args[0] in ("-V", "--version", "version"):
+        print(f"SZN Tools {VERSION}")
+        return 0
+
     load_settings()
     selectable = "--selectable" in args or bool(SETTINGS.get("selectable"))
     if "--selectable" in args:
@@ -3538,6 +3638,7 @@ def main(argv: list[str] | None = None) -> int:
             sys.stderr.flush()
 
         if not args:
+            ensure_modules()
             if not sys.stdin.isatty() or not sys.stdout.isatty():
                 text = banner_block() + "\n\n" + render_menu()
                 if sys.stdout.isatty():
@@ -3547,13 +3648,12 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             return TUI(console, status=notice).loop()
 
-        if args[0] in ("-V", "--version", "version"):
-            print(f"SZN Tools {VERSION}")
-            return 0
         if args[0] in ("-h", "--help") and len(args) == 1:
+            ensure_modules()
             print(usage())
             return 0
 
+        ensure_modules()
         head, rest = args[0], args[1:]
 
         if head == "help":

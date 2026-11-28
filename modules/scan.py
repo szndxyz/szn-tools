@@ -343,9 +343,19 @@ class Browser:
         self.insecure = insecure
         self.cookies: dict[str, str] = {}
         self.last_error = ""
+        self._ctx_cache: ssl.SSLContext | None = None
+        self._conn: http.client.HTTPConnection | None = None
+        self._conn_key: tuple = ()
 
     # -- transport ---------------------------------------------------------
     def _ctx(self) -> ssl.SSLContext:
+        """The context for this profile, built once.
+
+        ssl._create_unverified_context() plus set_ciphers parses an OpenSSL
+        cipher string - ~0.5 ms, and it was being paid on every single request.
+        """
+        if self._ctx_cache is not None:
+            return self._ctx_cache
         prof = PROFILES[self.profile_name]
         ctx = ssl._create_unverified_context() if self.insecure \
             else ssl.create_default_context()
@@ -361,32 +371,48 @@ class Browser:
             ctx.set_alpn_protocols(["http/1.1"])
         except NotImplementedError:
             pass
+        self._ctx_cache = ctx
         return ctx
 
-    def _open(self) -> tuple[http.client.HTTPConnection, str]:
-        target_host = self.host
-        if self.origin:
-            # straight at the origin: the edge never sees the request
-            target_host = self.origin
-            if target_host.count(":") == 1 and not target_host.startswith("["):
-                target_host, port_text = target_host.rsplit(":", 1)
-                if port_text.isdigit():
-                    port = int(port_text)
-                else:
-                    port = self.port
-            else:
-                port = self.port
-        else:
-            port = self.port
+    def _target(self) -> tuple[str, int]:
+        """(host, port) to connect to - --origin overrides the host, as before."""
+        if not self.origin:
+            return self.host, self.port
+        target_host = self.origin
+        if target_host.count(":") == 1 and not target_host.startswith("["):
+            host, port_text = target_host.rsplit(":", 1)
+            if port_text.isdigit():
+                return host, int(port_text)
+        return target_host, self.port
 
-        conn = http.client.HTTPConnection(target_host, port, timeout=self.timeout)
+    def _drop(self) -> None:
+        conn, self._conn = self._conn, None
+        self._conn_key = ()
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def _connect(self) -> http.client.HTTPConnection:
+        """Open a fresh connection and keep it for the next request.
+
+        One connection per Browser, not one per request: a handshake per
+        attempt was the single largest cost in a password run, and it is pure
+        overhead - the requests are identical either way.
+        """
+        host, port = self._target()
+        conn = http.client.HTTPConnection(host, port, timeout=self.timeout)
         if self.scheme == "https":
-            raw = socket.create_connection((target_host, port), self.timeout)
+            raw = socket.create_connection((host, port), self.timeout)
             tls = self._ctx().wrap_socket(raw, server_hostname=self.host)
             conn.sock = tls
         else:
             conn.connect()
-        return conn, self.base
+        self._conn = conn
+        self._conn_key = (self.scheme, host, port, self.host,
+                          self.profile_name, self.insecure)
+        return conn
 
     def get(self, path: str, profile: str | None = None, method: str = "GET",
             body: bytes | None = None, extra: dict[str, str] | None = None,
@@ -410,50 +436,56 @@ class Browser:
         out = {"status": 0, "reason": "", "headers": {}, "body": b"", "text": "",
                "elapsed": 0.0, "error": "", "url": path}
         started = time.perf_counter()
-        conn = None
-        try:
-            conn, _ = self._open()
-            conn.putrequest(method, path, skip_host=True, skip_accept_encoding=True)
-            for key in prof["order"]:
-                if key == "cookie":
-                    if cookie:
-                        conn.putheader("cookie", cookie)
-                    continue
-                if key in values:
-                    conn.putheader(key, values[key])
-            for key, val in (extra or {}).items():
-                conn.putheader(key, val)
-            if body is not None:
-                conn.putheader("content-length", str(len(body)))
-            conn.endheaders(body)
+        # Two passes at most. The first rides the kept connection; if that
+        # socket had gone stale the second opens a new one and resends. A
+        # server that answers `connection: close` drops the socket so the next
+        # request pays a handshake instead of failing once.
+        for attempt in (0, 1):
+            conn = self._conn if attempt == 0 else None
+            try:
+                if conn is None:
+                    conn = self._connect()
+                conn.putrequest(method, path, skip_host=True,
+                                skip_accept_encoding=True)
+                for key in prof["order"]:
+                    if key == "cookie":
+                        if cookie:
+                            conn.putheader("cookie", cookie)
+                        continue
+                    if key in values:
+                        conn.putheader(key, values[key])
+                for key, val in (extra or {}).items():
+                    conn.putheader(key, val)
+                if body is not None:
+                    conn.putheader("content-length", str(len(body)))
+                conn.endheaders(body)
 
-            resp = conn.getresponse()
-            raw = resp.read()
-            out["status"] = resp.status
-            out["reason"] = resp.reason or ""
-            hdrs: dict[str, str] = {}
-            cookies = []
-            for key, val in resp.getheaders():
-                low = key.lower()
-                if low == "set-cookie":
-                    cookies.append(val)
-                hdrs[low] = val
-            if cookies:
-                hdrs["set-cookie"] = "\n".join(cookies)
-                for k, v in _cookie_pairs(hdrs["set-cookie"]):
-                    self.cookies[k] = v
-            out["headers"] = hdrs
-            out["body"] = szn._decompress(raw, hdrs)
-            out["text"], _ = szn._decode(out["body"], hdrs)
-            out["url"] = f"{self.scheme}://{values['host']}{path}"
-        except (OSError, ssl.SSLError, http.client.HTTPException) as exc:
-            out["error"] = str(exc) or exc.__class__.__name__
-        finally:
-            if conn is not None:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
+                resp = conn.getresponse()
+                raw = resp.read()
+                if resp.will_close:
+                    self._drop()
+                out["status"] = resp.status
+                out["reason"] = resp.reason or ""
+                hdrs: dict[str, str] = {}
+                cookies = []
+                for key, val in resp.getheaders():
+                    low = key.lower()
+                    if low == "set-cookie":
+                        cookies.append(val)
+                    hdrs[low] = val
+                if cookies:
+                    hdrs["set-cookie"] = "\n".join(cookies)
+                    for k, v in _cookie_pairs(hdrs["set-cookie"]):
+                        self.cookies[k] = v
+                out["headers"] = hdrs
+                out["body"] = szn._decompress(raw, hdrs)
+                out["text"], _ = szn._decode(out["body"], hdrs)
+                out["url"] = f"{self.scheme}://{values['host']}{path}"
+                break
+            except (OSError, ssl.SSLError, http.client.HTTPException) as exc:
+                self._drop()
+                if attempt:
+                    out["error"] = str(exc) or exc.__class__.__name__
         out["elapsed"] = time.perf_counter() - started
         return out
 

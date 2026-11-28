@@ -5,10 +5,8 @@ own body, so `from szn import ...` here always resolves to the already-defined
 core (szn aliases __main__ into sys.modules before the first module import).
 """
 
-import concurrent.futures
 import json
 import os
-import platform
 import random
 import re
 import shutil
@@ -17,13 +15,13 @@ import ssl
 import string
 import subprocess
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 
 import szn
 
-WINDOWS = platform.system() == "Windows"
+# os.name is instant. platform.system() shells out to WMI on Windows and costs
+# ~120 ms at import - paid by every command, including --version.
+WINDOWS = os.name == "nt"
 STATE = os.path.join(os.path.expanduser("~"), ".szn")
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
@@ -112,6 +110,11 @@ def req(url: str, method: str = "GET", data=None, headers: dict | None = None,
         timeout: float = 10.0, insecure: bool = False, follow: bool = True,
         max_redirects: int = 5) -> Resp:
     """Stateless request with redirect following, gzip, and charset detection."""
+    # Imported here, not at module level: urllib.request drags in http.client,
+    # http.cookiejar and logging - ~100 ms that only this function needs.
+    import urllib.error
+    import urllib.request
+
     r = Resp()
     r.url = url
     body = data.encode() if isinstance(data, str) else data
@@ -204,6 +207,8 @@ def parallel(fn, items, workers: int = 8) -> list:
     items = list(items)
     if not items:
         return []
+    # concurrent.futures costs ~80 ms to import and only this helper needs it.
+    import concurrent.futures
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(workers, len(items)))) as pool:
         return list(pool.map(fn, items))
 
