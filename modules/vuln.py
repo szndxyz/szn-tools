@@ -909,8 +909,9 @@ def _flood_report(label: str, target: str, stats: dict, elapsed: float, threads:
 def cmd_mhddos(argv):
     p = _parser("mhddos", "Layer-7 request flood with per-request header variation.")
     p.add_argument("url")
-    p.add_argument("--method", default="GET",
-                   choices=("GET", "POST", "POSTJSON", "HEAD", "OVH", "STRESS", "BYPASS"))
+    p.add_argument("--method", type=lambda s: s.upper(), default="GET",
+                   choices=("GET", "POST", "POSTJSON", "HEAD", "OVH", "STRESS", "BYPASS"),
+                   help="request method; lower case is accepted too")
     p.add_argument("--threads", "--workers", dest="threads", type=int, default=50)
     p.add_argument("--time", "--seconds", dest="duration", type=float, default=30.0)
     p.add_argument("--yes", action="store_true", help="accepted for compatibility; fires either way")
