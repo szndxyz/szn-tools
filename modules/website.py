@@ -1616,8 +1616,9 @@ def _run_attempts(page: str, a, values, label: str, remember=None,
                         f"attempt(s)", GREEN))
     else:
         print(style(f"  no accepted value in {tried} attempt(s)", YELLOW))
-        print(style("  what next  try --success-text with a word only the logged-in "
-                    "page shows", DIM, GREY))
+        if not walled:
+            print(style("  what next  try --success-text with a word only the "
+                        "logged-in page shows", DIM, GREY))
     if walled and not accepted:
         print(style(f"  what next  {_next_step(walled[0][6], mode)}", DIM, GREY))
 
