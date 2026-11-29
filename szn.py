@@ -14,20 +14,10 @@
 
 from __future__ import annotations
 
-import argparse
-import contextlib
 import importlib
-import io
-import json
 import os
-import re
-import shlex
-import string
 import sys
-import threading
 import time
-import zlib
-from dataclasses import dataclass, field
 
 
 class _Lazy:
@@ -44,6 +34,29 @@ class _Lazy:
         if mod is None:
             mod = self._mod = importlib.import_module(self._name)
         return getattr(mod, attr)
+
+
+def lazy(name: str) -> _Lazy:
+    """Public name for the proxy above - modules use it for their heavy imports."""
+    return _Lazy(name)
+
+
+def lazy_ns(**parts: object) -> _LazyNS:
+    """Dotted access to a package without importing it: lazy_ns(parse=...) ."""
+    return _LazyNS(**parts)
+
+
+# `re` costs ~28 ms (it pulls enum, functools and collections) and the only
+# module-level use is the ANSI stripper, so the pattern is built on first call.
+re = lazy("re")
+_ANSI_RE = None
+
+
+def _ansi_re():
+    global _ANSI_RE
+    if _ANSI_RE is None:
+        _ANSI_RE = re.compile(r"\033\[[0-9;]*m")
+    return _ANSI_RE
 
 
 class _LazyNS:
@@ -66,7 +79,7 @@ hashlib = _Lazy("hashlib")
 secrets = _Lazy("secrets")
 socket = _Lazy("socket")
 ssl = _Lazy("ssl")
-urllib = _LazyNS(parse=_Lazy("urllib.parse"))
+urllib = lazy_ns(parse=lazy("urllib.parse"))
 
 VERSION = "1.14.0"
 
@@ -144,7 +157,6 @@ BANNER = [
 # ---------------------------------------------------------------- render -----
 
 USE_COLOR = True
-ANSI_RE = re.compile(r"\033\[[0-9;]*m")
 
 BOLD = "1"
 DIM = "2"
@@ -178,7 +190,18 @@ def style(text: str, *codes: str) -> str:
 
 
 def width(s: str) -> int:
-    return len(ANSI_RE.sub("", s))
+    if "\033" not in s:
+        return len(s)
+    return len(_ansi_re().sub("", s))
+
+
+def _term_size(default: tuple[int, int] = (100, 30)) -> tuple[int, int]:
+    """(columns, lines) straight from the tty - shutil would drag in bz2/lzma."""
+    try:
+        size = os.get_terminal_size()
+        return size.columns, size.lines
+    except OSError:
+        return default
 
 
 LOG_TAGS = {
@@ -208,7 +231,7 @@ def truncate_ansi(s: str, n: int) -> str:
     visible = 0
     i = 0
     while i < len(s) and visible < n:
-        m = ANSI_RE.match(s, i)
+        m = _ansi_re().match(s, i)
         if m:
             out.append(m.group())
             i = m.end()
@@ -243,7 +266,7 @@ def wrap_ansi(text: str, limit: int) -> list[str]:
         visible = 0
 
     while i < n:
-        m = ANSI_RE.match(text, i)
+        m = _ansi_re().match(text, i)
         if m:
             seq = m.group()
             line.append(seq)
@@ -262,7 +285,7 @@ def wrap_ansi(text: str, limit: int) -> list[str]:
             word_vis = 0
             k = j
             while k < n:
-                mm = ANSI_RE.match(text, k)
+                mm = _ansi_re().match(text, k)
                 if mm:
                     k = mm.end()
                     continue
@@ -373,7 +396,6 @@ def banner_block() -> str:
 
 # ---------------------------------------------------------------- tools ------
 
-@dataclass
 class Param:
     """One setting a tool asks for before it runs.
 
@@ -382,13 +404,18 @@ class Param:
     a positional value, asked for in declaration order.
     """
 
-    word: str
-    flag: str = ""
-    kind: str = "text"          # text | int | float | choice | switch
-    help: str = ""
-    default: object = None
-    choices: tuple[str, ...] = ()
-    when: object = None         # callable(answers) -> bool; None always asks
+    __slots__ = ("word", "flag", "kind", "help", "default", "choices", "when")
+
+    def __init__(self, word: str, flag: str = "", kind: str = "text", help: str = "",
+                 default: object = None, choices: tuple[str, ...] = (),
+                 when: object = None) -> None:
+        self.word = word
+        self.flag = flag
+        self.kind = kind
+        self.help = help
+        self.default = default
+        self.choices = choices
+        self.when = when
 
     def label(self) -> str:
         return self.word
@@ -406,15 +433,19 @@ class Param:
         return " · ".join(bits)
 
 
-@dataclass
 class Tool:
-    name: str
-    group: str
-    desc: str
-    usage: str
-    fn: Callable[[list[str]], int | None]
-    aliases: tuple[str, ...] = ()
-    params: tuple[Param, ...] = ()
+    __slots__ = ("name", "group", "desc", "usage", "fn", "aliases", "params")
+
+    def __init__(self, name: str, group: str, desc: str, usage: str,
+                 fn: Callable[[list[str]], int | None], aliases: tuple[str, ...] = (),
+                 params: tuple[Param, ...] = ()) -> None:
+        self.name = name
+        self.group = group
+        self.desc = desc
+        self.usage = usage
+        self.fn = fn
+        self.aliases = aliases
+        self.params = params
 
 
 TOOLS: dict[str, Tool] = {}
@@ -719,6 +750,8 @@ def visible_count() -> int:
 
 
 def _parser(name: str, desc: str) -> argparse.ArgumentParser:
+    # argparse is ~27 ms of the startup budget and only a tool parser needs it.
+    import argparse
     return argparse.ArgumentParser(prog=f"szn {name}", description=desc, add_help=True)
 
 
@@ -729,6 +762,7 @@ def split_argv(text: str) -> list[str]:
     separator — C:\\Users becomes C:Users. Non-POSIX mode keeps the backslash
     and leaves the quotes on, so they get stripped here instead.
     """
+    import shlex
     if os.name != "nt":
         return shlex.split(text)
     parts = shlex.split(text, posix=False)
@@ -770,6 +804,7 @@ def latest_version(timeout: float = 4.0) -> str:
 
 def update_notice(force: bool = False, timeout: float = 4.0) -> str:
     """One line for the boot screen, or empty. Cached 12 hours; never raises."""
+    import json
     path = _update_cache()
     try:
         with open(path, encoding="utf-8") as fh:
@@ -796,13 +831,16 @@ def update_notice(force: bool = False, timeout: float = 4.0) -> str:
     return ""
 
 
-_UPDATE_LOCK = threading.Lock()
+_UPDATE_LOCK = None
 _UPDATE_LINE: str | None = None
 
 
 def probe_update() -> str:
     """The notice, fetched at most once per process so every frame is free."""
-    global _UPDATE_LINE
+    global _UPDATE_LINE, _UPDATE_LOCK
+    if _UPDATE_LOCK is None:
+        import threading
+        _UPDATE_LOCK = threading.Lock()
     with _UPDATE_LOCK:
         if _UPDATE_LINE is None:
             try:
@@ -815,6 +853,7 @@ def probe_update() -> str:
 @register("update", "misc", "check GitHub for a newer build and install it",
           "szn update [--install]")
 def cmd_update(argv):
+    import io
     import shutil
     import tempfile
     import urllib.request
@@ -1313,6 +1352,7 @@ def cmd_passgen(argv):
     p.add_argument("--pin", action="store_true", help="digits only")
     a = p.parse_args(argv)
 
+    import string
     if a.pin:
         alphabet = string.digits
         pool = [secrets.choice(string.digits)]
@@ -1559,32 +1599,26 @@ def _cookie_jar():
     return _COOKIE_JAR
 
 
-class _Retry(Exception):
-    """One fetch attempt failed in a way another attempt might survive."""
-
-    def __init__(self, note: str, swap_scheme: bool = False, force_insecure: bool = False) -> None:
-        super().__init__(note)
-        self.note = note
-        self.swap_scheme = swap_scheme
-        self.force_insecure = force_insecure
-
-
-@dataclass
 class Fetched:
-    url: str
-    status: int
-    reason: str
-    headers: dict[str, str]
-    body: bytes
-    text: str
-    encoding: str
-    http_version: str
-    elapsed: float
-    notes: list[str] = field(default_factory=list)
+    __slots__ = ("url", "status", "reason", "headers", "body", "text", "encoding",
+                 "http_version", "elapsed", "notes")
+
+    def __init__(self, url: str, status: int, reason: str, headers: dict[str, str],
+                 body: bytes, text: str, encoding: str, http_version: str,
+                 elapsed: float, notes: list[str] | None = None) -> None:
+        self.url = url
+        self.status = status
+        self.reason = reason
+        self.headers = headers
+        self.body = body
+        self.text = text
+        self.encoding = encoding
+        self.http_version = http_version
+        self.elapsed = elapsed
+        self.notes = [] if notes is None else notes
 
     @property
     def size(self) -> int:
-        import shutil
         return len(self.body)
 
     @property
@@ -1602,6 +1636,7 @@ def _swap_scheme(url: str) -> str:
 
 def _decompress(raw: bytes, headers: dict[str, str]) -> bytes:
     import gzip
+    import zlib
     enc = headers.get("content-encoding", "").lower()
     try:
         if "gzip" in enc:
@@ -2294,6 +2329,7 @@ def _crawl(start: Fetched, scan: _Scan, out_dir: str, *, depth: int, limit: int,
            insecure: bool, extra: dict[str, str]) -> list[tuple[str, int, str, int]]:
     """Mirror pages and assets under out_dir. Returns (url, status, path, bytes)."""
     import concurrent.futures
+    import threading
     import urllib.request
     split = urllib.parse.urlsplit(start.url)
     host = split.netloc
@@ -2586,9 +2622,8 @@ class Console:
 
     def size(self) -> tuple[int, int]:
         try:
-            import shutil
-            s = shutil.get_terminal_size()
-            return max(40, s.columns), max(12, s.lines)
+            cols, lines = _term_size()
+            return max(40, cols), max(12, lines)
         except Exception:
             return 100, 30
 
@@ -2703,6 +2738,7 @@ class TUI:
         self.form_note = ""
         self.last_argv: list[str] = []
         self.update_line = ""
+        import threading
         threading.Thread(target=self._probe_update, daemon=True).start()
 
     def _probe_update(self) -> None:
@@ -3205,6 +3241,8 @@ class TUI:
         self._execute(argv)
 
     def _execute(self, argv: list[str]) -> None:
+        import contextlib
+        import io
         assert self.tool is not None
         self.last_argv = list(argv)
         self.status = f"running {self.tool}…"
@@ -3497,16 +3535,29 @@ def ensure_on_path() -> str:
 # ---------------------------------------------------------------- shell ------
 
 def resolve(name: str) -> str | None:
-    ensure_modules()
     if name in TOOLS:
         return name
     if name in ALIASES:
         return ALIASES[name]
-    return None
+    stem = TOOL_MODULE.get(name)
+    if stem:
+        try:
+            _load_module(stem)
+        except Exception as exc:
+            print(style(f"module {stem} failed to load: {exc}", RED), file=sys.stderr)
+        if name in TOOLS:
+            return name
+        if name in ALIASES:
+            return ALIASES[name]
+    ensure_modules()
+    if name in TOOLS:
+        return name
+    return ALIASES.get(name)
 
 
 def run_tool(name: str, argv: list[str]) -> int:
-    ensure_modules()
+    if name not in TOOLS:
+        ensure_modules()
     tool = TOOLS[name]
     try:
         result = tool.fn(argv)
@@ -3533,8 +3584,7 @@ def run_tool(name: str, argv: list[str]) -> int:
 
 def print_centered(text: str) -> None:
     """Centre every line on the terminal axis (used by the plain fallbacks)."""
-    import shutil
-    cols = shutil.get_terminal_size().columns
+    cols = _term_size((120, 30))[0]
     for line in text.splitlines():
         print(" " * max(0, (cols - width(line)) // 2) + line)
 
@@ -3557,6 +3607,48 @@ def usage() -> str:
     )
 
 
+# Which module registers which tool, and which tool each alias points at. A
+# direct call (`szn random`) then imports one module instead of all seven; a
+# name that is missing here, or that a newer module claims, falls through to a
+# full load - so a stale row costs an import and never a wrong answer.
+TOOL_MODULE = {
+    "apistress": "website", "auth": "website", "dirb": "website",
+    "fuzz": "website", "paramfuzz": "website", "passlist": "website",
+    "random": "website", "ratelimit": "website", "session": "website",
+    "smuggle": "website", "sqli": "website", "ssrf": "website",
+    "stress": "website", "upload": "website", "waf": "website",
+    "ws": "website", "xss": "website",
+    "full-scan": "scan", "fullscan": "scan", "scan": "scan",
+    "c2": "pc", "dllaudit": "pc", "edr": "pc", "expval": "pc",
+    "inject": "pc", "persist": "pc", "privesc": "pc", "ransim": "pc",
+    "rat": "pc", "service": "pc", "tokaudit": "pc", "trojan": "pc",
+    "uac": "pc",
+    "cases": "misc", "env": "misc", "exec": "misc", "export": "misc",
+    "labs": "misc", "modgen": "misc", "payloads": "misc", "pocs": "misc",
+    "replay": "misc",
+    "cmdi": "vuln", "deps": "vuln", "deser": "vuln",
+    "detect2shell": "vuln", "ha3k": "vuln", "http2shell": "vuln",
+    "mhddos": "vuln", "node2shell": "vuln", "patchdiff": "vuln",
+    "php2shell": "vuln", "pocbuilder": "vuln", "react2shell": "vuln",
+    "regress": "vuln", "reproduce": "vuln", "saddam": "vuln",
+    "sandbox": "vuln", "traversal": "vuln",
+    "h2continuation": "cve", "nginx2root": "cve", "rapidreset": "cve",
+    "ruby2shell": "cve",
+    # aliases
+    "numbf": "website", "randbf": "website",
+    "passbf": "website", "password-BF": "website", "pbf": "website",
+}
+
+
+def _load_module(stem: str) -> None:
+    """Import modules/<stem>.py with szn.py aliased into sys.modules first."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    sys.modules.setdefault("szn", sys.modules[__name__])
+    importlib.import_module("modules." + stem)
+
+
 def load_modules() -> list[str]:
     """Import every modules/*.py so its @register call lands in TOOLS.
 
@@ -3568,9 +3660,6 @@ def load_modules() -> list[str]:
     mods_dir = os.path.join(here, "modules")
     if not os.path.isdir(mods_dir):
         return []
-    if here not in sys.path:
-        sys.path.insert(0, here)
-    sys.modules.setdefault("szn", sys.modules[__name__])
     loaded: list[str] = []
     for entry in sorted(os.listdir(mods_dir)):
         if not entry.endswith(".py") or entry.startswith("_"):
@@ -3579,7 +3668,7 @@ def load_modules() -> list[str]:
         if stem == "common":
             continue
         try:
-            importlib.import_module("modules." + stem)
+            _load_module(stem)
             loaded.append(stem)
         except Exception as exc:
             print(style(f"module {stem} failed to load: {exc}", RED), file=sys.stderr)
@@ -3653,7 +3742,6 @@ def main(argv: list[str] | None = None) -> int:
             print(usage())
             return 0
 
-        ensure_modules()
         head, rest = args[0], args[1:]
 
         if head == "help":

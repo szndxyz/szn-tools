@@ -5,19 +5,24 @@ own body, so `from szn import ...` here always resolves to the already-defined
 core (szn aliases __main__ into sys.modules before the first module import).
 """
 
-import json
 import os
-import random
-import re
-import shutil
-import socket
-import ssl
 import string
-import subprocess
 import time
-import urllib.parse
 
 import szn
+
+# Heavy stdlib is a stand-in until a tool runs the line that needs it. `shutil`
+# on its own drags in bz2, lzma and compression.zstd (~45 ms), socket/ssl bring
+# the whole TLS stack, and urllib.parse pulls ipaddress - none of it belongs in
+# `szn uuid`.
+hashlib = szn.lazy("hashlib")
+httpclient = szn.lazy("http.client")
+json = szn.lazy("json")
+random = szn.lazy("random")
+socket = szn.lazy("socket")
+ssl = szn.lazy("ssl")
+subprocess = szn.lazy("subprocess")
+urllib = szn.lazy_ns(parse=szn.lazy("urllib.parse"))
 
 # os.name is instant. platform.system() shells out to WMI on Windows and costs
 # ~120 ms at import - paid by every command, including --version.
@@ -296,6 +301,20 @@ def bar(value: int, total: int, width: int = 24) -> str:
     return "█" * filled + "·" * (width - filled)
 
 
+def term_cols(default: int = 120) -> int:
+    """Terminal width without paying for shutil (and its bz2/lzma/zstd chain)."""
+    try:
+        cols = int(os.environ.get("COLUMNS") or 0)
+    except ValueError:
+        cols = 0
+    if cols > 0:
+        return cols
+    try:
+        return os.get_terminal_size().columns
+    except OSError:
+        return default
+
+
 def print_table(rows: list[tuple], headers: tuple[str, ...], gap: str = "  ") -> None:
     """Plain column layout that shrinks to the terminal instead of wrapping.
 
@@ -308,7 +327,7 @@ def print_table(rows: list[tuple], headers: tuple[str, ...], gap: str = "  ") ->
         for i, cell in enumerate(row):
             widths[i] = max(widths[i], szn.width(str(cell)))
 
-    cols = shutil.get_terminal_size((120, 30)).columns
+    cols = term_cols(120)
     total = sum(widths) + len(gap) * (len(headers) - 1)
     while total > cols - 2 and max(widths) > 8:
         widest = widths.index(max(widths))

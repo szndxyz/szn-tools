@@ -5,36 +5,57 @@ box so a monitor can be measured against it, or it audits a configuration and
 reports what an attacker would find. Nothing is installed, nothing is hidden.
 """
 
-import base64
-import csv
-import ctypes
-import io
 import os
 import random
 import re
-import socket
 import struct
-import subprocess
 import sys
-import threading
 import time
 
 import szn
 from szn import (BOLD, CYAN, DIM, GREEN, GREY, PURPLE, RED, YELLOW, _parser,
-                 human, log, register, style)
-from modules.common import (CREDS, WINDOWS, ensure_state, is_user_writable,
-                            parallel, powershell, print_table, rand_token, read_json,
-                            run, write_json, writable_dir, lines_from, read_bytes, read_text)
+                 log, register, style)
+from modules.common import (WINDOWS, is_user_writable, powershell, print_table,
+                            rand_token, run, writable_dir, read_bytes, read_text)
 
 try:
     import winreg
 except ImportError:  # non-Windows: every module reports and exits
     winreg = None
 
-K32 = ctypes.WinDLL("kernel32", use_last_error=True) if WINDOWS else None
-ADV = ctypes.WinDLL("advapi32", use_last_error=True) if WINDOWS else None
-PSAPI = ctypes.WinDLL("psapi", use_last_error=True) if WINDOWS else None
-USER32 = ctypes.WinDLL("user32", use_last_error=True) if WINDOWS else None
+
+class _Dll:
+    """A WinDLL handle that opens on first call.
+
+    ctypes plus the four WinDLL loads cost ~10 ms at import and only the tools
+    that touch a process ever use them, so the handle is built on demand.
+    """
+
+    __slots__ = ("_name", "_handle")
+
+    def __init__(self, name: str) -> None:
+        self._name = name
+        self._handle = None
+
+    def __getattr__(self, attr: str):
+        handle = self._handle
+        if handle is None:
+            handle = self._handle = ctypes.WinDLL(self._name, use_last_error=True)
+        return getattr(handle, attr)
+
+
+ctypes = szn.lazy("ctypes")
+K32 = _Dll("kernel32")
+ADV = _Dll("advapi32")
+PSAPI = _Dll("psapi")
+
+# Deferred for the same reason: nothing here runs unless a tool needs it.
+base64 = szn.lazy("base64")
+csv = szn.lazy("csv")
+io = szn.lazy("io")
+socket = szn.lazy("socket")
+subprocess = szn.lazy("subprocess")
+threading = szn.lazy("threading")
 
 DANGEROUS_PRIVS = {
     "SeDebugPrivilege", "SeImpersonatePrivilege", "SeAssignPrimaryTokenPrivilege",
@@ -639,9 +660,6 @@ def cmd_inject(argv):
 
 # ============================================================= dll ==========
 
-WRITABLE_MARKERS = ("\\appdata\\", "\\temp\\", "\\users\\public\\", "\\downloads\\",
-                    "\\desktop\\", "\\documents\\", "\\programdata\\")
-
 
 @register("dllaudit", "pc", "find DLL search-path hijack exposure",
           "szn dllaudit [--pid N] [--limit 40]")
@@ -787,21 +805,6 @@ def _sid_string(sid_ptr) -> str:
     return "?"
 
 
-def _sid_name(sid_ptr) -> str:
-    ADV.LookupAccountSidW.argtypes = [ctypes.c_wchar_p, ctypes.c_void_p, ctypes.c_wchar_p,
-                                      ctypes.POINTER(ctypes.c_uint32), ctypes.c_wchar_p,
-                                      ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32)]
-    name = ctypes.create_unicode_buffer(256)
-    domain = ctypes.create_unicode_buffer(256)
-    nlen = ctypes.c_uint32(256)
-    dlen = ctypes.c_uint32(256)
-    use = ctypes.c_uint32(0)
-    if ADV.LookupAccountSidW(None, sid_ptr, name, ctypes.byref(nlen), domain,
-                             ctypes.byref(dlen), ctypes.byref(use)):
-        return f"{domain.value}\\{name.value}" if domain.value else name.value
-    return _sid_string(sid_ptr)
-
-
 @register("tokaudit", "pc", "examine token privileges, groups, integrity",
           "szn tokaudit")
 def cmd_token(argv):
@@ -911,11 +914,6 @@ def cmd_uac(argv):
 
 
 # ============================================================= edr =========
-
-AV_HINTS = ("defender", "msmpeng", "crowdstrike", "csagent", "sentinel", "csfalcon",
-            "carbonblack", "cb.exe", "cylance", "sophos", "mcafee", "symantec",
-            "trend", "kaspersky", "bitdefender", "elastic-endpoint", "tanium",
-            "cortex", "xagt", "falcon", "traps", "sepm", "mdm")
 
 
 @register("edr", "pc", "assess endpoint detection coverage",

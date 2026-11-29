@@ -6,26 +6,28 @@ artifact or a measured result; none of them stops at a plan.
 """
 
 import base64
-import hashlib
-import json
 import os
 import random
 import re
-import socket
-import ssl
 import struct
-import subprocess
 import sys
 import time
-import urllib.parse
 
 import szn
 from szn import (BOLD, CYAN, DIM, GREEN, GREY, PURPLE, RED, YELLOW, _parser,
-                 human, log, register, style)
+                 log, register, style)
 from modules.common import (CMDI, TRAVERSAL, USER_AGENTS, WINDOWS, ensure_state,
-                            hostport, norm_url, now_stamp, parallel, pct, print_table,
-                            rand_token, raw_http, req, report as _report, run,
-                            write_json, lines_from, read_bytes, read_json, read_text)
+                            hostport, norm_url, now_stamp, print_table,
+                            rand_token, req, report as _report, run, urllib,
+                            read_json, read_text)
+
+# Deferred: hashlib (~35 ms with _hashlib), socket and ssl (~50 ms together) are
+# only touched by the tools that actually speak to a host.
+hashlib = szn.lazy("hashlib")
+json = szn.lazy("json")
+socket = szn.lazy("socket")
+ssl = szn.lazy("ssl")
+subprocess = szn.lazy("subprocess")
 
 SEC_KEYWORDS = (
     "auth", "permission", "privilege", "sanitiz", "escape", "validat", "verify",

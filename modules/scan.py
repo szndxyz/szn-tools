@@ -9,24 +9,20 @@ from, so a hit is reproducible and a miss is explainable.
     szn full-scan https://target --cf-clearance <token> --cf-ua "<ua that solved it>"
 """
 
-import http.client
-import json
+from __future__ import annotations
+
 import os
 import random
 import re
-import shutil
-import socket
-import ssl
 import struct
 import time
-import urllib.parse
 
 import szn
 from szn import (BOLD, CYAN, DIM, GREEN, GREY, PINK, PURPLE, RED, YELLOW, Param,
                  _parser, human, log, register, style)
-from modules.common import (CMDI, DIRS, PARAMS, SQLI, SSRF_TARGETS, TRAVERSAL, XSS,
-                            ensure_state, hostport, norm_url, parallel, print_table,
-                            rand_token, read_text, report as _report, write_json)
+from modules.common import (hostport, httpclient, json, norm_url, parallel,
+                            print_table, rand_token, socket, ssl, term_cols,
+                            urllib, write_json)
 
 # ------------------------------------------------------------- edge ranges ---
 
@@ -314,7 +310,7 @@ def _cookie_pairs(set_cookie: str) -> list[tuple[str, str]]:
 
 def _say(text: str, indent: int = 11, cap: int = 104) -> None:
     """A phase line that wraps to the window instead of running off the edge."""
-    cols = max(60, min(shutil.get_terminal_size((110, 30)).columns, cap))
+    cols = max(60, min(term_cols(110), cap))
     pad = " " * indent
     for line in szn.wrap_ansi(text, max(30, cols - indent)):
         print(pad + line)
@@ -323,7 +319,7 @@ def _say(text: str, indent: int = 11, cap: int = 104) -> None:
 class Browser:
     """An HTTP/1.1 client that sends a browser's headers in a browser's order.
 
-    `http.client` is used directly instead of urllib because urllib normalises
+    `httpclient` is used directly instead of urllib because urllib normalises
     and reorders headers, and header order is half of what the bot check reads.
     """
 
@@ -344,7 +340,7 @@ class Browser:
         self.cookies: dict[str, str] = {}
         self.last_error = ""
         self._ctx_cache: ssl.SSLContext | None = None
-        self._conn: http.client.HTTPConnection | None = None
+        self._conn: httpclient.HTTPConnection | None = None
         self._conn_key: tuple = ()
 
     # -- transport ---------------------------------------------------------
@@ -394,7 +390,7 @@ class Browser:
             except Exception:
                 pass
 
-    def _connect(self) -> http.client.HTTPConnection:
+    def _connect(self) -> httpclient.HTTPConnection:
         """Open a fresh connection and keep it for the next request.
 
         One connection per Browser, not one per request: a handshake per
@@ -402,7 +398,7 @@ class Browser:
         overhead - the requests are identical either way.
         """
         host, port = self._target()
-        conn = http.client.HTTPConnection(host, port, timeout=self.timeout)
+        conn = httpclient.HTTPConnection(host, port, timeout=self.timeout)
         if self.scheme == "https":
             raw = socket.create_connection((host, port), self.timeout)
             tls = self._ctx().wrap_socket(raw, server_hostname=self.host)
@@ -482,7 +478,7 @@ class Browser:
                 out["text"], _ = szn._decode(out["body"], hdrs)
                 out["url"] = f"{self.scheme}://{values['host']}{path}"
                 break
-            except (OSError, ssl.SSLError, http.client.HTTPException) as exc:
+            except (OSError, ssl.SSLError, httpclient.HTTPException) as exc:
                 self._drop()
                 if attempt:
                     out["error"] = str(exc) or exc.__class__.__name__

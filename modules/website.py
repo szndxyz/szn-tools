@@ -5,33 +5,43 @@ what came back: status, size, timing, reflection context. Findings are only
 reported when a discriminating signal separates them from the baseline.
 """
 
-import base64
-import hashlib
 import html
 import os
 import random
 import re
-import secrets
-import socket
-import ssl
-import string
 import struct
-import threading
 import time
-import urllib.parse
 from html.parser import HTMLParser
 
 import szn
-from szn import (BOLD, CYAN, DIM, GREEN, GREY, PURPLE, RED, YELLOW, Param,
+from szn import (DIM, GREEN, GREY, PURPLE, RED, YELLOW, Param,
                  _parser, human, log, register, style)
-from modules.common import (CMDI, CREDS, DIRS, PARAMS, SQLI, SSRF_TARGETS,
-                            TRAVERSAL, UPLOAD_NAMES, UPLOAD_TYPES, USER_AGENTS, XSS,
+from modules.common import (CREDS, DIRS, PARAMS, SQLI, SSRF_TARGETS,
+                            UPLOAD_NAMES, UPLOAD_TYPES, XSS,
                             entropy, hostport, lines_from, norm_url, now_stamp, parallel,
-                            pct, print_table, rand_token, raw_http, read_bytes, read_json,
-                            read_text, req, report as _report, write_json, ensure_state)
-# The login client is the same ordered-header, cookie-jar browser the scanner
-# uses, so a form that sits behind a bot check still answers.
-from modules.scan import Browser
+                            pct, print_table, rand_token, raw_http,
+                            read_text, req, report as _report, urllib, write_json,
+                            ensure_state)
+
+# Only the tools that hash, connect or open a thread need these; deferring them
+# keeps `szn random -h` off the TLS stack.
+base64 = szn.lazy("base64")
+hashlib = szn.lazy("hashlib")
+secrets = szn.lazy("secrets")
+socket = szn.lazy("socket")
+ssl = szn.lazy("ssl")
+threading = szn.lazy("threading")
+
+
+def _browser():
+    """The login client is the same ordered-header, cookie-jar browser the
+    scanner uses, so a form that sits behind a bot check still answers.
+
+    Imported on the call, not at module load: scan.py drags http.client in with
+    it and most WEBSITE tools never open a login page.
+    """
+    from modules.scan import Browser
+    return Browser
 
 
 # ------------------------------------------------------------ helpers -------
@@ -1075,8 +1085,6 @@ COMMON_PASSWORDS = (
     "January2024!", "Company123", "Welcome1", "Welcome123", "Passw0rd",
 )
 
-DIGITS = string.digits
-
 
 def _url_path(url: str) -> str:
     """Just the path and query, which is what the browser client takes."""
@@ -1101,7 +1109,7 @@ class LoginPage:
         self.timeout = timeout
         self.user_override = user_field
         self.pass_override = pass_field
-        self.browser = Browser(self.url, timeout=timeout, insecure=True)
+        self.browser = _browser()(self.url, timeout=timeout, insecure=True)
         self.path = _url_path(self.url)
         self.method = "post"
         self.hidden: dict[str, str] = {}
@@ -1217,7 +1225,7 @@ class DirectPage:
                  user_field: str = "", pass_field: str = "") -> None:
         self.url = norm_url(url)
         self.timeout = timeout
-        self.browser = Browser(self.url, timeout=timeout, insecure=True)
+        self.browser = _browser()(self.url, timeout=timeout, insecure=True)
         self.path = _url_path(self.url)
         self.method = "post"
         self.hidden: dict[str, str] = {}

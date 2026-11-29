@@ -13,15 +13,16 @@ evidence, and every verdict says which signal it came from.
 """
 
 import os
-import socket
-import ssl
 import struct
 import time
-import urllib.parse
 
 import szn
-from szn import BOLD, CYAN, DIM, GREEN, GREY, PURPLE, RED, YELLOW, _parser, log, register, style
-from modules.common import hostport, norm_url, req, report as _report
+from szn import DIM, GREEN, GREY, PURPLE, RED, YELLOW, _parser, log, register, style
+from modules.common import hostport, norm_url, req, report as _report, urllib
+
+# Both land on the first probe, not at import: ssl alone is ~35 ms.
+socket = szn.lazy("socket")
+ssl = szn.lazy("ssl")
 
 # ------------------------------------------------------------------ h2 ------
 

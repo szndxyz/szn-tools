@@ -6,29 +6,32 @@ replayer and case builder feed the regress harness, the sandbox and execution
 managers keep runs contained, and the exporter turns a run into evidence.
 """
 
-import argparse
-import csv
-import ctypes
-import hashlib
-import html
-import io
-import json
 import os
-import platform
 import re
-import shlex
-import shutil
-import subprocess
 import sys
 import time
 
 import szn
-from szn import (BOLD, CYAN, DIM, GREEN, GREY, PURPLE, RED, YELLOW, _parser,
+from szn import (DIM, GREEN, GREY, PURPLE, RED, YELLOW, _parser,
                  human, log, register, style)
 from modules.common import (CMDI, DIRS, PARAMS, SQLI, SSRF_TARGETS, TRAVERSAL,
                             UPLOAD_NAMES, USER_AGENTS, XSS, WINDOWS, ensure_state,
                             now_stamp, print_table, rand_token, read_json, req,
                             write_json, lines_from, read_bytes, read_text)
+
+# Imported on the call, not at module load. Together these are ~90 ms of
+# interpreter start-up - ctypes pulls _ctypes, shutil pulls bz2/lzma/zstd, and
+# `platform` shells out to WMI on Windows.
+csv = szn.lazy("csv")
+ctypes = szn.lazy("ctypes")
+hashlib = szn.lazy("hashlib")
+html = szn.lazy("html")
+io = szn.lazy("io")
+json = szn.lazy("json")
+platform = szn.lazy("platform")
+shutil = szn.lazy("shutil")
+subprocess = szn.lazy("subprocess")
+argparse = szn.lazy("argparse")
 
 ROOT = ensure_state()
 PAYLOAD_DIR = ensure_state("payloads")
